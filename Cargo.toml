@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = ["crates/pku-tui"]
+exclude = ["vendor/cyper", "vendor/pku3b"]
+
+[patch.crates-io]
+cyper = { path = "vendor/cyper" }
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+publish = false
+
+[profile.release]
+lto = true
+codegen-units = 1

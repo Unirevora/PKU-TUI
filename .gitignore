@@ -1,0 +1,54 @@
+# Cargo builds and local packages. Cargo.lock belongs in this application repo.
+target/
+/dist/
+*.exe
+*.pdb
+**/*.rs.bk
+
+# Local upstream checkout, never a submodule or build input.
+/vendor/pku3b/
+
+# Account data, session cookies and credentials.
+.env
+.env.*
+!.env.example
+cfg.toml
+pku-tui.toml
+ua.json
+ua-*.json
+cookies.json
+cookies.txt
+*.pem
+*.key
+*.pfx
+
+# Teaching site caches, replays and local downloads.
+.cache/
+cache/
+with_cache-*
+with_cache_bytes-*
+video_download/
+downloads/
+*.mp4
+*.ts
+*.m3u8
+*.part
+*.tmp
+/*.pdf
+/*.zip
+/*.docx
+/*.pptx
+/*.xlsx
+
+# Local verification notes, browser captures and tooling.
+/docs/VERIFICATION.md
+/.playwright-mcp/
+*.log
+__pycache__/
+*.py[cod]
+.venv/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+Desktop.ini
