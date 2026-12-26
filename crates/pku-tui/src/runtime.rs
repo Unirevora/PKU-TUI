@@ -776,7 +776,7 @@ mod tests {
         app.select_course_index(1);
         assert_eq!(app.visible_announcements().len(), 4);
         app.set_view(View::Assignments);
-        assert_eq!(app.visible_assignments().len(), 2);
+        assert_eq!(app.visible_assignments().len(), 3);
         app.set_filter("操作系统");
         assert_eq!(app.visible_assignments().len(), 1);
         app.set_view(View::Announcements);
@@ -785,7 +785,7 @@ mod tests {
         let (items, failed) =
             crate::data::collect_courses(source.courses().await.unwrap(), |id| async move {
                 anyhow::ensure!(id != "course-2", "missing course");
-                Ok(vec![id])
+                Ok(id)
             })
             .await
             .unwrap();

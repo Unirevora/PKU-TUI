@@ -143,8 +143,10 @@ async fn feed_titles_are_centered_and_actions_use_the_row_course() {
     );
     app.set_view(View::Assignments);
     let mut items = app.assignments.clone();
+    items.truncate(2);
     items[0].deadline = None;
     items[1].submitted = false;
+    items[1].grade = None;
     app.set_assignments(items);
     assert_eq!(
         app.visible_assignments().get(0).unwrap().course_id,
@@ -181,7 +183,6 @@ async fn navigation_keeps_student_and_ta_courses_separate() {
     app.handle_key(press(KeyCode::Char(']')));
     let student = app.selected_course().unwrap().id.clone();
     for view in [
-        View::Grades,
         View::CourseTable,
         View::Enrollment,
         View::Thesis,
@@ -414,18 +415,16 @@ async fn navigation_hit_test_and_mouse_click() {
 
     app.set_view(View::Courses);
     let layout = ui::layout::compute(rect, &app);
-    let (_, grades_tab) = layout
+    let (_, assignments_tab) = layout
         .tab_items
         .iter()
-        .find(|(view, _)| *view == View::Grades)
-        .expect("grades tab");
-    assert_eq!(
-        ui::tab_hit_test(rect, &app, grades_tab.x, grades_tab.y),
-        Some(View::Grades)
-    );
-    let action = ui::handle_mouse(rect, &mut app, click(grades_tab.x, grades_tab.y));
-    assert_eq!(action, AppAction::LoadView(View::Grades));
-    assert_eq!(app.view(), View::Grades);
+        .find(|(view, _)| *view == View::Assignments)
+        .expect("assignments tab");
+    let (x, y) = (assignments_tab.x, assignments_tab.y);
+    assert_eq!(ui::tab_hit_test(rect, &app, x, y), Some(View::Assignments));
+    let action = ui::handle_mouse(rect, &mut app, click(x, y));
+    assert_eq!(action, AppAction::LoadView(View::Assignments));
+    assert_eq!(app.view(), View::Assignments);
 
     app.set_view(View::Courses);
     let layout = ui::layout::compute(rect, &app);
@@ -510,6 +509,7 @@ fn tabs_are_topmost_and_task_count_sits_at_the_bottom_right() {
         .filter(|character| !character.is_whitespace())
         .collect();
     assert!(top.contains("公告"));
+    assert!(!top.contains("成绩"));
     assert!(!top.contains("PKU3B"));
     assert!(top.starts_with("PKU-TUI"));
 
@@ -543,14 +543,28 @@ fn label_only_tabs_keep_their_keyboard_and_mouse_targets() {
         }
     }
     for (key, target) in [
+        (KeyCode::Char('1'), View::Announcements),
         (KeyCode::Char('2'), View::Assignments),
-        (KeyCode::Char('9'), View::Thesis),
+        (KeyCode::Char('3'), View::CourseContent),
+        (KeyCode::Char('4'), View::Downloads),
+        (KeyCode::Tab, View::CourseTable),
+        (KeyCode::BackTab, View::Downloads),
+        (KeyCode::Char('5'), View::CourseTable),
+        (KeyCode::Char('6'), View::Enrollment),
+        (KeyCode::Char('7'), View::TaGrading),
+        (KeyCode::Char('8'), View::Thesis),
         (KeyCode::F(3), View::Tasks),
         (KeyCode::Char('0'), View::Settings),
         (KeyCode::Char('?'), View::Help),
     ] {
         app.handle_key(press(key));
         assert_eq!(app.view(), target);
+    }
+    assert_eq!(app.handle_key(press(KeyCode::Char('9'))), AppAction::None);
+    assert_eq!(app.view(), View::Help);
+    for (index, view) in View::ALL.into_iter().enumerate() {
+        assert_eq!(view.index(), index);
+        assert_eq!(View::from_index(index), Some(view));
     }
 }
 
@@ -828,6 +842,7 @@ fn assignment_submission_download_button() {
         title: "线性表实验".into(),
         deadline: None,
         submitted: true,
+        grade: None,
         body: Vec::new(),
         attachments: Vec::new(),
     }]);
@@ -842,6 +857,80 @@ fn assignment_submission_download_button() {
             assert_eq!(request.target_id.as_deref(), Some("asg-1"));
         }
         other => panic!("expected RunTask, got {other:?}"),
+    }
+}
+
+#[compio::test]
+async fn grades_are_highlighted_in_both_themes_and_filter_without_changing_submission_actions() {
+    use ratatui::style::Modifier;
+    let mut app = App::<MockDataSource>::new();
+    app.load_all(&MockDataSource::new()).await.unwrap();
+    app.set_view(View::Assignments);
+    app.assignments[0].body.push("已评分后会公布答案".into());
+    app.set_filter("已评分");
+    assert_eq!(app.visible_assignments().len(), 1);
+    assert_eq!(app.primary_button(), Some(UiButton::DownloadSubmission));
+    assert!(app.submit_assignment_request().is_none());
+    assert_eq!(
+        app.download_submission_request()
+            .unwrap()
+            .target_id
+            .as_deref(),
+        Some("asg-2")
+    );
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        app.set_theme_mode(mode);
+        let text = render_to_string(&app, 108, 24);
+        assert!(text.contains("成绩：已评分·92/100"), "{text}");
+        assert!(text.contains("状态：已提交"));
+        let buf = render_buffer(&app, 108, 24);
+        let highlights = buf
+            .content
+            .iter()
+            .filter(|cell| {
+                cell.symbol() == "评"
+                    && cell.fg == app.theme().success
+                    && cell.modifier.contains(Modifier::BOLD)
+            })
+            .count();
+        assert_eq!(highlights, 2);
+        assert!(render_to_string(&app, 26, 20).contains("已评分92"));
+    }
+    app.set_filter("92");
+    assert_eq!(app.visible_assignments().len(), 1);
+    app.set_filter("已提交");
+    assert_eq!(app.visible_assignments().len(), 2);
+    app.set_filter("未提交");
+    assert_eq!(app.primary_button(), Some(UiButton::SubmitAssignment));
+}
+
+#[test]
+fn standalone_grades_are_read_only_and_never_claim_a_submission() {
+    let mut app = App::<MockDataSource>::new();
+    app.set_view(View::Assignments);
+    app.set_assignments(vec![Assignment {
+        id: "grade:1".into(),
+        course_id: "c".into(),
+        title: "期中测验".into(),
+        deadline: None,
+        submitted: false,
+        grade: Some(crate::domain::Grade {
+            score: "0".into(),
+            possible: None,
+            standalone: true,
+        }),
+        body: Vec::new(),
+        attachments: Vec::new(),
+    }]);
+    let text = render_to_string(&app, 108, 24);
+    assert!(text.contains("已评分·0"));
+    assert!(!text.contains("提交") && !text.contains("截止"));
+    assert!(app.primary_button().is_none());
+    assert!(app.submit_assignment_request().is_none());
+    assert!(app.download_submission_request().is_none());
+    for key in [' ', 'd', 's'] {
+        assert_eq!(app.handle_key(press(KeyCode::Char(key))), AppAction::None);
+        assert!(!app.input_open());
     }
 }
 
@@ -966,6 +1055,7 @@ fn drop_course_disabled_and_backend_notes() {
         title: "线性表实验".into(),
         deadline: None,
         submitted: false,
+        grade: None,
         body: Vec::new(),
         attachments: Vec::new(),
     }]);
@@ -1157,6 +1247,7 @@ fn filtered_navigation_and_actions_share_the_same_rows_after_reload() {
         title: title.into(),
         deadline: None,
         submitted: false,
+        grade: None,
         body: vec![],
         attachments: vec![],
     };
@@ -1352,7 +1443,7 @@ async fn input_and_confirm_keep_the_original_assignment_target() {
 async fn writes_are_scoped_to_the_current_view_and_require_confirmation() {
     let mut app = App::<MockDataSource>::new();
     app.load_all(&MockDataSource::new()).await.unwrap();
-    app.set_view(View::Grades);
+    app.set_view(View::CourseTable);
     for c in "duxb i".chars() {
         assert_eq!(app.handle_key(press(KeyCode::Char(c))), AppAction::None);
         assert!(!app.input_open() && !app.confirm_open());

@@ -1,6 +1,6 @@
 use crate::domain::{Course, TaskId, TaskRequest, split_course_term};
 
-pub const VIEW_COUNT: usize = 13;
+pub const VIEW_COUNT: usize = 12;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
@@ -9,7 +9,6 @@ pub enum View {
     Assignments,
     CourseContent,
     Downloads,
-    Grades,
     CourseTable,
     Enrollment,
     TaGrading,
@@ -26,7 +25,6 @@ impl View {
         View::Assignments,
         View::CourseContent,
         View::Downloads,
-        View::Grades,
         View::CourseTable,
         View::Enrollment,
         View::TaGrading,
@@ -41,7 +39,6 @@ impl View {
         View::Assignments,
         View::CourseContent,
         View::Downloads,
-        View::Grades,
         View::CourseTable,
         View::Enrollment,
         View::TaGrading,
@@ -58,7 +55,6 @@ impl View {
             View::Assignments => "作业",
             View::CourseContent => "课程内容",
             View::Downloads => "回放下载",
-            View::Grades => "成绩",
             View::CourseTable => "课表",
             View::Enrollment => "选课",
             View::TaGrading => "TA 登分",
@@ -76,7 +72,6 @@ impl View {
             View::Assignments => "作业",
             View::CourseContent => "内容",
             View::Downloads => "回放",
-            View::Grades => "成绩",
             View::CourseTable => "课表",
             View::Enrollment => "选课",
             View::TaGrading => "TA",
@@ -88,21 +83,7 @@ impl View {
     }
 
     pub fn index(self) -> usize {
-        match self {
-            View::Courses => 0,
-            View::Announcements => 1,
-            View::Assignments => 2,
-            View::CourseContent => 3,
-            View::Downloads => 4,
-            View::Grades => 5,
-            View::CourseTable => 6,
-            View::Enrollment => 7,
-            View::TaGrading => 8,
-            View::Thesis => 9,
-            View::Tasks => 10,
-            View::Settings => 11,
-            View::Help => 12,
-        }
+        self as usize
     }
 
     pub fn from_index(index: usize) -> Option<View> {

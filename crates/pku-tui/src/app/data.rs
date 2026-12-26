@@ -1,7 +1,7 @@
 use super::{App, View, settings_items};
 use crate::data::DataSource;
 use crate::domain::{
-    Announcement, Assignment, Course, CourseContentItem, CourseTableEntry, EnrollmentCourse, Grade,
+    Announcement, Assignment, Course, CourseContentItem, CourseTableEntry, EnrollmentCourse,
     Replay, TaGradeTask, TaskProgress, ThesisItem,
 };
 
@@ -107,25 +107,37 @@ impl<D: DataSource> App<D> {
     }
 
     pub(crate) fn visible_assignments(&self) -> Rows<'_, Assignment> {
-        let include = |item: &Assignment| Some(&item.course_id) == self.assignments_scope.as_ref();
+        let graded_only = self.filters[View::Assignments.index()] == "已评分";
+        let include = |item: &Assignment| {
+            self.assignments_scope
+                .as_ref()
+                .is_none_or(|id| id == &item.course_id)
+                && (!graded_only || item.grade.is_some())
+        };
         self.filtered_by(
             View::Assignments,
             &self.assignments,
             |item| {
                 format!(
-                    "{} {} {} {} {}",
+                    "{} {} {} {} {} {}",
                     self.course_name(&item.course_id),
                     item.title,
                     item.deadline.as_deref().unwrap_or_default(),
                     item.body.join(" "),
-                    if item.submitted {
+                    if item.grade_only() {
+                        ""
+                    } else if item.submitted {
                         "已提交"
                     } else {
                         "未提交"
-                    }
+                    },
+                    item.grade
+                        .as_ref()
+                        .map(|grade| format!("已评分 成绩 {}", grade.label()))
+                        .unwrap_or_default()
                 )
             },
-            if self.assignments_scope.is_some() {
+            if self.assignments_scope.is_some() || graded_only {
                 Some(&include)
             } else {
                 None
@@ -155,18 +167,6 @@ impl<D: DataSource> App<D> {
                 } else {
                     "未下载"
                 }
-            )
-        })
-    }
-
-    pub(crate) fn visible_grades(&self) -> Rows<'_, Grade> {
-        self.filtered(View::Grades, &self.grades, |item| {
-            format!(
-                "{} {} {} {}",
-                item.course_title,
-                item.term.as_deref().unwrap_or_default(),
-                item.grade.as_deref().unwrap_or_default(),
-                item.score.as_deref().unwrap_or_default()
             )
         })
     }
@@ -300,7 +300,6 @@ impl<D: DataSource> App<D> {
             View::Assignments => self.visible_assignments().len(),
             View::CourseContent => self.visible_contents().len(),
             View::Downloads => self.visible_replays().len(),
-            View::Grades => self.visible_grades().len(),
             View::CourseTable => self.visible_table().len(),
             View::Enrollment => self.visible_enrollment().len(),
             View::TaGrading => self.visible_ta_grades().len(),

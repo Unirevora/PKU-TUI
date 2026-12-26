@@ -6,6 +6,11 @@ use serde::Deserialize;
 pub use video::{CourseVideo, CourseVideoHandle, CourseVideoSource};
 
 impl Client {
+    /// The cookie filename identifies the account. with_cache hashes the entire key.
+    pub(crate) fn scoped_cache_key(&self, name: &str) -> String {
+        format!("{:?}:{name}", self.0.cookie_restore_path)
+    }
+
     /// 已保存的教学网会话是否仍然有效。只访问教学网，不访问 IAAA。
     pub async fn blackboard_session_valid(&self) -> bool {
         match self.0.http_client.bb_homepage().await {
@@ -170,7 +175,7 @@ impl Blackboard {
         log::info!("fetching courses...");
 
         let courses = with_cache(
-            "Blackboard::_get_courses",
+            &self.client.scoped_cache_key("Blackboard::_get_courses"),
             self.client.cache_ttl(),
             self._get_courses(),
         )
@@ -622,7 +627,7 @@ impl CourseDetailHandle {
                 self.id, column_id
             ))
             .await
-            .context("fetch gradebook columns")?;
+            .context("fetch grades for column")?;
         Ok(val.results)
     }
 
@@ -645,38 +650,55 @@ impl CourseDetailHandle {
         Ok(val.results)
     }
 
-    pub async fn all_grades(&self) -> anyhow::Result<Vec<GradeRecord>> {
+    pub async fn all_grades(&self, user_id: &str) -> anyhow::Result<(Vec<GradeRecord>, usize)> {
+        use futures_util::{StreamExt, stream};
         let columns = self.gradebook_columns().await?;
-
-        let mut all_grades = Vec::new();
-        for col in &columns {
-            if let Some(grading) = &col.grading
-                && grading.grading_type == "Calculated"
+        let mut requests = stream::iter(columns.into_iter().filter(|col| {
+            !(col
+                .grading
+                .as_ref()
+                .is_some_and(|g| g.grading_type == "Calculated")
                 && col.name.contains("总计")
-                && !col.name.contains("平时")
-            {
-                continue;
-            }
-
-            let grade_data = match self.gradedata(&col.id).await {
-                Ok(data) => data.into_iter().next(),
-                Err(_) => None,
+                && !col.name.contains("平时"))
+        }))
+        .map(|col| async move {
+            let result = self.gradedata(&col.id).await;
+            (col, result)
+        })
+        .buffered(2);
+        let mut failed = 0;
+        let mut all_grades = Vec::new();
+        while let Some((column, result)) = requests.next().await {
+            let score = match result {
+                Ok(users) => personal_score(&users, user_id),
+                Err(err) => {
+                    log::warn!("grade column {} unavailable: {err:#}", column.id);
+                    failed += 1;
+                    None
+                }
             };
-
-            let possible = col.score.as_ref().map(|s| s.possible).unwrap_or(0.0);
-            let score = grade_data
-                .and_then(|g| g.display_grade)
-                .and_then(|d| d.score);
-
+            // Keep empty columns for duplicate-title detection.
             all_grades.push(GradeRecord {
                 course_name: self.data.name.clone(),
-                column_name: col.name.clone(),
+                column,
                 score,
-                possible,
             });
         }
-        Ok(all_grades)
+        Ok((all_grades, failed))
     }
+}
+
+fn personal_score(users: &[GradeUser], user_id: &str) -> Option<f64> {
+    let row = users.iter().find(|user| user.user_id == user_id)?;
+    if row.exempt
+        || matches!(
+            row.status.as_deref(),
+            Some("NeedsGrading" | "InProgress" | "NotAttempted")
+        )
+    {
+        return None;
+    }
+    row.display_grade.as_ref()?.score
 }
 
 #[derive(Debug, Deserialize)]
@@ -686,6 +708,10 @@ pub struct CourseDetail {
 }
 
 impl CourseDetail {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
     pub fn is_available(&self) -> bool {
         self.availability
             .as_ref()
@@ -701,6 +727,8 @@ struct Availability {
 #[derive(Debug, Deserialize)]
 pub struct GradebookColumn {
     pub id: String,
+    #[serde(rename = "contentId")]
+    pub content_id: Option<String>,
     pub name: String,
     pub score: Option<ColumnScore>,
     pub grading: Option<Grading>,
@@ -748,9 +776,8 @@ pub struct DisplayGrade {
 #[derive(Debug)]
 pub struct GradeRecord {
     pub course_name: String,
-    pub column_name: String,
+    pub column: GradebookColumn,
     pub score: Option<f64>,
-    pub possible: f64,
 }
 
 #[derive(Debug)]
@@ -800,12 +827,8 @@ impl CourseHandle {
 
         let entries = dom
             .select(&Selector::parse("#courseMenuPalette_contents > li > a").unwrap())
-            .map(|a| {
-                let text = a.text().collect::<String>();
-                let href = a.value().attr("href").unwrap();
-                Ok((text, href.to_owned()))
-            })
-            .collect::<anyhow::Result<HashMap<_, _>>>()?;
+            .filter_map(|a| Some((a.text().collect(), a.attr("href")?.to_owned())))
+            .collect();
 
         Ok(entries)
     }
@@ -814,7 +837,9 @@ impl CourseHandle {
         log::info!("fetching course {}", self.meta.title());
 
         let entries = with_cache(
-            &format!("CourseHandle::_get_{}", self.meta.id),
+            &self
+                .client
+                .scoped_cache_key(&format!("CourseHandle::_get_{}", self.meta.id)),
             self.client.cache_ttl(),
             self._get(),
         )
@@ -1407,14 +1432,14 @@ impl CourseContentData {
             .context("failed to collect 3 child elements")?;
 
         let kind = match img.attr("alt") {
-            Some("作业") => CourseContentKind::Assignment,
-            Some("音频") => CourseContentKind::Audio,
-            Some("内容文件夹") => CourseContentKind::Folder,
-            Some("项目") => CourseContentKind::Document,
-            Some("文件") => CourseContentKind::File,
-            Some("测试") => CourseContentKind::Quiz,
-            Some("Web 链接") => CourseContentKind::WebLink,
-            Some("图像") => CourseContentKind::Image,
+            Some("作业" | "Assignment") => CourseContentKind::Assignment,
+            Some("音频" | "Audio") => CourseContentKind::Audio,
+            Some("内容文件夹" | "Content Folder") => CourseContentKind::Folder,
+            Some("项目" | "Item") => CourseContentKind::Document,
+            Some("文件" | "File") => CourseContentKind::File,
+            Some("测试" | "Test") => CourseContentKind::Quiz,
+            Some("Web 链接" | "Web Link") => CourseContentKind::WebLink,
+            Some("图像" | "Image") => CourseContentKind::Image,
             alt => {
                 log::warn!("unknown content kind: {alt:?}");
                 CourseContentKind::Unknown
@@ -1439,35 +1464,14 @@ impl CourseContentData {
             .map(|p| collect_text(p).trim().to_owned())
             .collect::<Vec<_>>();
 
-        let mut attachments = detail_div
-            .select(&Selector::parse("ul.attachments > li > a").unwrap())
-            .map(|a| {
+        let attachments = detail_div
+            .select(&Selector::parse("ul.attachments > li > a, audio + ul > li > a").unwrap())
+            .filter_map(|a| {
+                let href = a.attr("href")?.trim();
                 let text = a.text().collect::<String>();
-                let href = a.value().attr("href").unwrap();
-                let text = if let Some(text) = text.strip_prefix("\u{a0}") {
-                    text.to_owned()
-                } else {
-                    text
-                };
-                Ok((text, href.to_owned()))
+                (!href.is_empty()).then(|| (text.trim().to_owned(), href.to_owned()))
             })
-            .collect::<anyhow::Result<Vec<_>>>()?;
-
-        let audio = detail_div
-            .select(&Selector::parse("audio + ul > li > a").unwrap())
-            .map(|a| {
-                let text = a.text().collect::<String>();
-                let href = a.value().attr("href").unwrap();
-                let text = if let Some(text) = text.strip_prefix("\u{a0}") {
-                    text.to_owned()
-                } else {
-                    text
-                };
-                Ok((text, href.to_owned()))
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
-
-        attachments.extend(audio);
+            .collect();
 
         Ok(CourseContentData {
             id,
@@ -1514,7 +1518,25 @@ fn assignment_deadline(dom: &scraper::Html) -> Option<String> {
         })
 }
 
+fn assignment_attempt(dom: &scraper::Html) -> Option<String> {
+    let label = dom
+        .select(&Selector::parse("h3#currentAttempt_label").unwrap())
+        .next()?;
+    Some(
+        label
+            .text()
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
 impl CourseAssignmentHandle {
+    pub fn content_id(&self) -> &str {
+        &self.content.id
+    }
+
     pub fn id(&self) -> String {
         let mut hasher = std::hash::DefaultHasher::new();
         self.course.id.hash(&mut hasher);
@@ -1523,58 +1545,43 @@ impl CourseAssignmentHandle {
         format!("{x:x}")
     }
 
-    async fn _get(&self) -> anyhow::Result<CourseAssignmentData> {
-        let dom = self
-            .client
-            .bb_course_assignment_uploadpage(&self.course.id, &self.content.id)
-            .await?;
-
-        let deadline = assignment_deadline(&dom);
-
-        let attempt = self._get_current_attempt().await?;
-
-        Ok(CourseAssignmentData { deadline, attempt })
-    }
-    pub async fn get(&self) -> anyhow::Result<CourseAssignment> {
-        let data = with_cache(
-            &format!(
-                "CourseAssignmentHandle::_get_v2_{}_{}",
-                self.content.id, self.course.id
-            ),
-            self.client.cache_ttl(),
-            self._get(),
-        )
-        .await?;
-
-        Ok(CourseAssignment {
-            client: self.client.clone(),
-            course: self.course.clone(),
-            content: self.content.clone(),
-            data,
-        })
-    }
-
-    async fn _get_current_attempt(&self) -> anyhow::Result<Option<String>> {
+    /// 实时读取本人的提交记录，不打开新尝试的上传页。
+    pub(crate) async fn current(&self) -> anyhow::Result<CourseAssignment> {
         let dom = self
             .client
             .bb_course_assignment_viewpage(&self.course.id, &self.content.id)
             .await?;
+        Ok(CourseAssignment {
+            client: self.client.clone(),
+            course: self.course.clone(),
+            content: self.content.clone(),
+            deadline: assignment_deadline(&dom),
+            attempt: assignment_attempt(&dom),
+        })
+    }
 
-        let attempt_label = if let Some(e) = dom
-            .select(&Selector::parse("h3#currentAttempt_label").unwrap())
-            .next()
-        {
-            e.text().collect::<String>()
-        } else {
-            return Ok(None);
-        };
-
-        let attempt_label = attempt_label
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-
-        Ok(Some(attempt_label))
+    pub async fn get(&self) -> anyhow::Result<CourseAssignment> {
+        let mut assignment = self.current().await?;
+        // 仅缓存部分页面需要从上传表单补充的截止日期。
+        if assignment.deadline.is_none() {
+            let key = self.client.scoped_cache_key(&format!(
+                "assignment_deadline_{}_{}",
+                self.content.id, self.course.id
+            ));
+            assignment.deadline = with_cache(&key, self.client.cache_ttl(), async {
+                let dom = self
+                    .client
+                    .bb_course_assignment_uploadpage(&self.course.id, &self.content.id)
+                    .await?;
+                Ok(assignment_deadline(&dom))
+            })
+            .await
+            .unwrap_or_else(|err| {
+                log::warn!("supplementary deadline unavailable: {err:#}");
+                None
+            });
+        }
+        Ok(assignment)
     }
 
     /// 获取教学网当前显示的本人提交附件，不缓存尝试或下载链接。
@@ -1606,11 +1613,7 @@ impl CourseAssignmentHandle {
 }
 
 fn parse_submission_attachments(dom: &scraper::Html) -> anyhow::Result<Vec<(String, url::Url)>> {
-    let attempt = Selector::parse("h3#currentAttempt_label").unwrap();
-    anyhow::ensure!(
-        dom.select(&attempt).next().is_some(),
-        "未找到本人的提交记录"
-    );
+    anyhow::ensure!(assignment_attempt(dom).is_some(), "未找到本人的提交记录");
 
     let origin = url::Url::parse(low_level::blackboard::UPLOAD_ASSIGNMENT)?;
     let links = Selector::parse("#currentAttempt_submissionList a.dwnldBtn[href]").unwrap();
@@ -1632,20 +1635,13 @@ fn parse_submission_attachments(dom: &scraper::Html) -> anyhow::Result<Vec<(Stri
         .collect()
 }
 
-#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
-struct CourseAssignmentData {
-    // descriptions: Vec<String>,
-    // attachments: Vec<(String, String)>,
-    deadline: Option<String>,
-    attempt: Option<String>,
-}
-
 #[derive(Debug, Clone)]
 pub struct CourseAssignment {
     client: Client,
     course: Arc<CourseMeta>,
     content: Arc<CourseContentData>,
-    data: CourseAssignmentData,
+    deadline: Option<String>,
+    attempt: Option<String>,
 }
 
 impl CourseAssignment {
@@ -1662,18 +1658,16 @@ impl CourseAssignment {
     }
 
     pub fn last_attempt(&self) -> Option<&str> {
-        self.data.attempt.as_deref()
+        self.attempt.as_deref()
     }
 
-    /// 不经缓存，重新获取当前尝试（[`Self::last_attempt`] 可能来自过期的缓存）
+    /// 文件选择期间也可能有人提交，重新获取当前尝试。
     pub async fn fetch_current_attempt(&self) -> anyhow::Result<Option<String>> {
-        CourseAssignmentHandle {
-            client: self.client.clone(),
-            course: self.course.clone(),
-            content: self.content.clone(),
-        }
-        ._get_current_attempt()
-        .await
+        let dom = self
+            .client
+            .bb_course_assignment_viewpage(&self.course.id, &self.content.id)
+            .await?;
+        Ok(assignment_attempt(&dom))
     }
 
     pub async fn get_submit_formfields(&self) -> anyhow::Result<HashMap<String, String>> {
@@ -1809,13 +1803,13 @@ impl CourseAssignment {
 
     /// Try to parse the deadline string into a NaiveDateTime.
     pub fn deadline(&self) -> Option<chrono::DateTime<chrono::Local>> {
-        let naive_dt = parse_deadline(self.data.deadline.as_deref()?)?;
+        let naive_dt = parse_deadline(self.deadline_raw()?)?;
         // `earliest` is None only for times skipped by a DST transition
         chrono::Local.from_local_datetime(&naive_dt).earliest()
     }
 
     pub fn deadline_raw(&self) -> Option<&str> {
-        self.data.deadline.as_deref()
+        self.deadline.as_deref()
     }
 
     pub async fn download_attachment(
@@ -1931,6 +1925,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn grade_requires_a_personal_published_score_including_zero() {
+        let rows: Vec<GradeUser> = serde_json::from_value(serde_json::json!([
+            {"userId":"other","displayGrade":{"score":98}},
+            {"userId":"me","status":"Graded","displayGrade":{"score":0}},
+            {"userId":"pending","status":"NeedsGrading","displayGrade":{"score":0}},
+            {"userId":"hidden","status":"Graded"},
+            {"userId":"excused","exempt":true,"displayGrade":{"score":50}},
+            {"userId":"fraction","displayGrade":{"score":9.75}}
+        ]))
+        .unwrap();
+        assert_eq!(personal_score(&rows, "me"), Some(0.0));
+        assert_eq!(personal_score(&rows, "fraction"), Some(9.75));
+        for id in ["pending", "hidden", "excused", "missing"] {
+            assert_eq!(personal_score(&rows, id), None);
+        }
+    }
+
+    #[compio::test]
+    async fn course_cache_is_partitioned_by_account() {
+        let client = |name: &str| {
+            Client::builder()
+                .cookie_restore_path(Some(crate::campus::utils::user_agent_data_path(name)))
+        };
+        let first = client("first").build().await.unwrap();
+        let second = client("second").build().await.unwrap();
+        assert_ne!(
+            first.scoped_cache_key("courses"),
+            second.scoped_cache_key("courses")
+        );
+        assert_eq!(
+            first.scoped_cache_key("courses"),
+            first.clone().scoped_cache_key("courses")
+        );
+    }
+
+    #[test]
     fn attempt_file_ids_include_every_file_once() {
         let html = r#"
             <a onclick="inlineView( event, '_11_1', 'x')">作业.pdf</a>
@@ -1963,6 +1993,18 @@ mod tests {
         assert_eq!((hidden.student_no(), hidden.name()), (None, None));
         let empty = parse(r#"{"id":"_1_1","userName":" ","name":{"given":""}}"#).unwrap();
         assert_eq!((empty.student_no(), empty.name()), (None, None));
+    }
+
+    #[test]
+    fn assignment_view_distinguishes_new_attempts_even_with_an_empty_label() {
+        let parse = |html: &str| assignment_attempt(&scraper::Html::parse_document(html));
+        assert_eq!(parse(r#"<form id="uploadAssignmentFormId"></form>"#), None);
+        assert_eq!(
+            parse(r#"<h3 id="currentAttempt_label"> 尝试   <span>2</span> </h3>"#).as_deref(),
+            Some("尝试 2")
+        );
+        // 即便标签没有文字，也不能把已有记录误判成首次提交。
+        assert!(parse(r#"<h3 id="currentAttempt_label"></h3>"#).is_some());
     }
 
     #[test]
@@ -2053,6 +2095,28 @@ mod tests {
         format!(
             r#"<li><img alt="{alt}"><div class="item" id="{id}"><h3><a href="{href}">{id}</a></h3></div><div class="details">{details}</div></li>"#
         )
+    }
+
+    #[test]
+    fn english_assignments_ignore_empty_attachment_links() {
+        let detail = r#"<audio></audio><ul class="attachments"><li>
+            <a>placeholder</a><a href=" ">empty</a>
+            <a href="/docs/report.pdf">&nbsp;report.pdf</a></li></ul>"#;
+        let html = format!(
+            r#"<ul id="content_listContainer">{}</ul>"#,
+            content_li(
+                "Assignment",
+                "_2_1",
+                "/webapps/assignment/uploadAssignment",
+                detail
+            )
+        );
+        let items = parse_content_list(&scraper::Html::parse_document(&html));
+        assert!(matches!(items[0].kind, CourseContentKind::Assignment));
+        assert_eq!(
+            items[0].attachments,
+            [("report.pdf".to_owned(), "/docs/report.pdf".to_owned())]
+        );
     }
 
     #[test]

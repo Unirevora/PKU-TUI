@@ -3,6 +3,7 @@ use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
+use std::borrow::Cow;
 
 use crate::app::{App, View, course_teacher_label, course_term_label};
 use crate::data::DataSource;
@@ -106,7 +107,8 @@ pub fn render<D: DataSource>(
             ..inner
         };
         let selected = index == app.selected_index();
-        let (title, subtitle, status) = row_text(app, index, theme);
+        let width = row.width.saturating_sub(3);
+        let (title, subtitle, status) = row_text(app, index, theme, width);
         let buf = frame.buffer_mut();
         if selected {
             buf.set_style(row, Style::default().bg(theme.selection_bg));
@@ -124,7 +126,6 @@ pub fn render<D: DataSource>(
             }
         }
         let x = row.x + 2;
-        let width = row.width.saturating_sub(3);
         let title_style = if selected {
             theme.selected_style()
         } else {
@@ -167,8 +168,8 @@ pub fn render<D: DataSource>(
         }
         let mut space = width;
         if let Some((label, style)) = status {
-            let cells = layout::text_width(label);
-            if cells < width {
+            let cells = layout::text_width(&label);
+            if cells <= width {
                 space = width.saturating_sub(cells + 2);
                 buf.set_string(
                     x + width - cells,
@@ -193,9 +194,14 @@ pub fn render<D: DataSource>(
     super::scrollbar::render(frame, area, len, layout.list_visible_count, offset, theme);
 }
 
-type RowText<'a> = (&'a str, String, Option<(&'static str, Style)>);
+type RowText<'a> = (&'a str, String, Option<(Cow<'static, str>, Style)>);
 
-fn row_text<'a, D: DataSource>(app: &'a App<D>, index: usize, theme: &Theme) -> RowText<'a> {
+fn row_text<'a, D: DataSource>(
+    app: &'a App<D>,
+    index: usize,
+    theme: &Theme,
+    width: u16,
+) -> RowText<'a> {
     match app.view() {
         View::Courses => {
             let item = app.visible_courses().get(index).unwrap();
@@ -214,20 +220,35 @@ fn row_text<'a, D: DataSource>(app: &'a App<D>, index: usize, theme: &Theme) -> 
             (
                 &item.title,
                 item.time.as_deref().unwrap_or("未知时间").into(),
-                (!item.attachments.is_empty()).then_some(("附件", theme.accent_soft_style())),
+                (!item.attachments.is_empty())
+                    .then_some(("附件".into(), theme.accent_soft_style())),
             )
         }
         View::Assignments => {
             let item = app.visible_assignments().get(index).unwrap();
-            (
-                &item.title,
-                item.deadline.as_deref().unwrap_or("无截止时间").into(),
-                Some(if item.submitted {
-                    ("已提交", theme.success_style())
+            let subtitle = if item.grade_only() {
+                "课程成绩"
+            } else {
+                item.deadline.as_deref().unwrap_or("无截止时间")
+            };
+            let status = if let Some(grade) = &item.grade {
+                let full = format!("已评分 {}", grade.label());
+                let short = format!("已评分 {}", grade.score);
+                let label = if layout::text_width(subtitle) + 2 + layout::text_width(&full) <= width
+                {
+                    full.into()
+                } else if layout::text_width(&short) <= width {
+                    short.into()
                 } else {
-                    ("未提交", theme.warning_style())
-                }),
-            )
+                    "已评分".into()
+                };
+                (label, theme.grade_style())
+            } else if item.submitted {
+                ("已提交".into(), theme.accent_soft_style())
+            } else {
+                ("未提交".into(), theme.warning_style())
+            };
+            (&item.title, subtitle.into(), Some(status))
         }
         View::CourseContent => {
             let item = app.visible_contents().get(index).unwrap();
@@ -240,7 +261,10 @@ fn row_text<'a, D: DataSource>(app: &'a App<D>, index: usize, theme: &Theme) -> 
                     .next()
                     .unwrap_or_default()
                     .into(),
-                Some((content_kind_label(item.kind), theme.accent_soft_style())),
+                Some((
+                    content_kind_label(item.kind).into(),
+                    theme.accent_soft_style(),
+                )),
             )
         }
         View::Downloads => {
@@ -249,23 +273,10 @@ fn row_text<'a, D: DataSource>(app: &'a App<D>, index: usize, theme: &Theme) -> 
                 &item.title,
                 item.duration.as_deref().unwrap_or("未知时长").into(),
                 Some(if item.downloaded {
-                    ("已下载", theme.success_style())
+                    ("已下载".into(), theme.success_style())
                 } else {
-                    ("未下载", theme.muted_style())
+                    ("未下载".into(), theme.muted_style())
                 }),
-            )
-        }
-        View::Grades => {
-            let item = app.visible_grades().get(index).unwrap();
-            (
-                &item.course_title,
-                format!(
-                    "{} · {} · {}",
-                    item.term.as_deref().unwrap_or("未知学期"),
-                    item.grade.as_deref().unwrap_or("—"),
-                    item.score.as_deref().unwrap_or("—")
-                ),
-                None,
             )
         }
         View::Enrollment => {
@@ -280,9 +291,9 @@ fn row_text<'a, D: DataSource>(app: &'a App<D>, index: usize, theme: &Theme) -> 
                         .unwrap_or_else(|| "—".into())
                 ),
                 Some(if item.selected {
-                    ("已选", theme.success_style())
+                    ("已选".into(), theme.success_style())
                 } else {
-                    ("未选", theme.muted_style())
+                    ("未选".into(), theme.muted_style())
                 }),
             )
         }
@@ -319,7 +330,7 @@ fn row_text<'a, D: DataSource>(app: &'a App<D>, index: usize, theme: &Theme) -> 
             (
                 app.task_title(task),
                 summary,
-                Some((task.status.label(), style)),
+                Some((task.status.label().into(), style)),
             )
         }
         View::Thesis => {

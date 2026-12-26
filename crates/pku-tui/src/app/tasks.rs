@@ -169,7 +169,7 @@ impl<D: DataSource> App<D> {
 
     pub(super) fn submit_assignment_request(&mut self) -> Option<TaskRequest> {
         let assignment = self.visible_assignments().get(self.selected_index())?;
-        if assignment.submitted {
+        if !assignment.can_submit() {
             return None;
         }
         Some(self.make_request(

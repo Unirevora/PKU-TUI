@@ -144,7 +144,8 @@ async fn get_contents(
     };
 
     let data = match utils::with_cache(
-        &format!("get_course_contents_{}", c.meta().id()),
+        &c.client()
+            .scoped_cache_key(&format!("get_course_contents_{}", c.meta().id())),
         c.client().cache_ttl(),
         fut,
     )
@@ -477,7 +478,7 @@ pub async fn submit(
         }
     }
 
-    // 作业列表有缓存，刚提交过的作业在缓存里可能仍显示未提交，这里重新获取
+    // 选择文件期间提交状态可能已变化，上传前重新核对。
     if !yes && let Some(att) = a.fetch_current_attempt().await? {
         use std::io::IsTerminal as _;
         anyhow::ensure!(

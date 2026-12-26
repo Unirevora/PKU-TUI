@@ -31,7 +31,6 @@ static CATALOG: LazyLock<Vec<Entry>> = LazyLock::new(|| {
         (View::Assignments, "a ls"),
         (View::CourseContent, "cc ls"),
         (View::Downloads, "v ls"),
-        (View::Grades, "g"),
         (View::CourseTable, "ct"),
         (View::Enrollment, "s show"),
         (View::TaGrading, "ta hw ls"),
@@ -42,7 +41,11 @@ static CATALOG: LazyLock<Vec<Entry>> = LazyLock::new(|| {
         (View::Courses, "courses"),
     ] {
         entries.push(Entry {
-            text: view.label().into(),
+            text: match view {
+                View::Assignments => "作业与成绩",
+                _ => view.label(),
+            }
+            .into(),
             hint: alias.into(),
             action: Action::View(view),
         });
@@ -417,12 +420,12 @@ impl<D: DataSource> App<D> {
                     let full = canonical(strip_prefix(&state.line));
                     let view = match full.as_str() {
                         "announcement list" => Some(View::Announcements),
-                        "assignment list" | "assignment list -a" | "assignment list --all" => {
-                            Some(View::Assignments)
-                        }
+                        "assignment list"
+                        | "assignment list -a"
+                        | "assignment list --all"
+                        | "grades" => Some(View::Assignments),
                         "course-content list" => Some(View::CourseContent),
                         "video list" => Some(View::Downloads),
-                        "grades" => Some(View::Grades),
                         "coursetable" => Some(View::CourseTable),
                         "syllabus show" => Some(View::Enrollment),
                         "ta hw ls" => Some(View::TaGrading),
@@ -545,6 +548,41 @@ mod tests {
             key(&mut app, KeyCode::Enter),
             AppAction::RunCommand(vec!["cache".into(), "clean".into()])
         );
+    }
+
+    #[test]
+    fn both_assignment_and_grade_queries_open_assignments() {
+        for query in ["作业", "成绩"] {
+            let mut app = Demo::new();
+            type_line(&mut app, query);
+            assert_eq!(
+                key(&mut app, KeyCode::Enter),
+                AppAction::LoadView(View::Assignments)
+            );
+            assert!(app.palette.is_none());
+        }
+    }
+
+    #[cfg(feature = "real")]
+    #[test]
+    fn grades_command_previews_assignments_only_in_demo() {
+        for query in ["grades", "pku3b g"] {
+            let mut app = Demo::new();
+            app.demo = true;
+            type_line(&mut app, query);
+            assert_eq!(
+                key(&mut app, KeyCode::Enter),
+                AppAction::LoadView(View::Assignments)
+            );
+            app.demo = false;
+            type_line(&mut app, query);
+            assert_eq!(key(&mut app, KeyCode::Enter), AppAction::None);
+            assert!(app.palette.as_ref().unwrap().confirm);
+            assert_eq!(
+                key(&mut app, KeyCode::Enter),
+                AppAction::RunCommand(words(query).unwrap())
+            );
+        }
     }
 
     #[cfg(feature = "real")]

@@ -202,13 +202,14 @@ def smoke(source):
         with conpty(exe, "--demo", *args) as demo:
             demo.step("", "本周答疑时间调整")
             demo.step(":", "命令面板")
-            demo.step("pku3b a ls -a\r", "进程调度实验")
+            demo.step("pku3b a ls -a\r", "进程调度实验", "已评分", "92 / 100")
+            demo.step("j", "下载本人提交", "已评分")
             demo.step("\x10", "命令面板")
             demo.step("a ls --help\r", "命令用法", "--all")
             demo.step("\x1b", "命令面板")
             demo.step("\x1b", "进程调度实验")
             demo.step("0", "加入用户 PATH", "课程学期")
-        print("PASS  demo, : and Ctrl+P, pku3b a ls -a, --help, settings, terminal restore")
+        print("PASS  demo, : and Ctrl+P, assignments with grades, --help, settings, terminal restore")
         with conpty(exe, *args) as local:
             local.step("", "初始化配置")
             local.step("\x1b", "命令")

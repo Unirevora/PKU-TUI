@@ -10,8 +10,15 @@ use crate::domain::{
     TaskRequest, TaskStatus, ThesisItem, ThesisMilestone, ThesisState,
 };
 
+#[derive(Default)]
+pub struct AssignmentFeed {
+    pub rows: Vec<Assignment>,
+    pub incomplete: bool,
+    pub grades_incomplete: bool,
+}
+
 // Limit concurrent course requests and keep the roster order for tied timestamps.
-pub(crate) async fn collect_courses<T, F: std::future::Future<Output = Result<Vec<T>>>>(
+pub(crate) async fn collect_courses<T, F: std::future::Future<Output = Result<T>>>(
     courses: Vec<Course>,
     fetch: impl Fn(String) -> F,
 ) -> Result<(Vec<T>, usize)> {
@@ -24,7 +31,7 @@ pub(crate) async fn collect_courses<T, F: std::future::Future<Output = Result<Ve
     let mut failed = 0;
     while let Some(result) = requests.next().await {
         match result {
-            Ok(items) => rows.extend(items),
+            Ok(items) => rows.push(items),
             Err(error) => {
                 failed += 1;
                 if failed == total {
@@ -44,8 +51,7 @@ pub trait DataSource {
     async fn login(&mut self, otp: Option<String>) -> Result<LoginOutcome>;
     async fn courses(&self) -> Result<Vec<Course>>;
     async fn announcements(&self, course_id: &str) -> Result<Vec<Announcement>>;
-    async fn assignments(&self, course_id: &str) -> Result<Vec<Assignment>>;
-    async fn grades(&self) -> Result<Vec<Grade>>;
+    async fn assignments(&self, course_id: &str) -> Result<AssignmentFeed>;
     async fn course_table(&self) -> Result<Vec<CourseTableEntry>>;
     async fn refresh(&mut self) -> Result<()>;
     async fn course_contents(&self, course_id: &str) -> Result<Vec<CourseContentItem>>;
@@ -77,7 +83,6 @@ pub struct MockDataSource {
     courses: Vec<Course>,
     announcements: Vec<Announcement>,
     assignments: Vec<Assignment>,
-    grades: Vec<Grade>,
     table: Vec<CourseTableEntry>,
 }
 
@@ -161,6 +166,7 @@ impl MockDataSource {
                 title: "线性表实验".into(),
                 deadline: Some("2026-12-27 23:59".into()),
                 submitted: false,
+                grade: None,
                 body: vec!["实现顺序表与链表，提交源码与报告。".into()],
                 attachments: vec![Attachment {
                     name: "lab1.pdf".into(),
@@ -173,22 +179,23 @@ impl MockDataSource {
                 title: "进程调度实验".into(),
                 deadline: Some("2026-12-30 23:59".into()),
                 submitted: true,
+                grade: Some(Grade {
+                    score: "92".into(),
+                    possible: Some("100".into()),
+                    standalone: false,
+                }),
                 body: vec!["完成 xv6 调度器修改。".into()],
                 attachments: vec![],
             },
-        ];
-        let grades = vec![
-            Grade {
-                course_title: "数据结构与算法".into(),
-                term: Some("2025-2026-2".into()),
-                grade: Some("A".into()),
-                score: Some("92".into()),
-            },
-            Grade {
-                course_title: "计算机网络".into(),
-                term: Some("2025-2026-2".into()),
-                grade: Some("B+".into()),
-                score: Some("85".into()),
+            Assignment {
+                id: "asg-3".into(),
+                course_id: "course-3".into(),
+                title: "网络抓包实验".into(),
+                deadline: Some("2027-01-03 23:59".into()),
+                submitted: true,
+                grade: None,
+                body: vec!["分析 TCP 连接的建立过程，提交实验报告。".into()],
+                attachments: vec![],
             },
         ];
         let table = vec![
@@ -221,7 +228,6 @@ impl MockDataSource {
             courses,
             announcements,
             assignments,
-            grades,
             table,
         }
     }
@@ -251,17 +257,16 @@ impl DataSource for MockDataSource {
             .collect())
     }
 
-    async fn assignments(&self, course_id: &str) -> Result<Vec<Assignment>> {
-        Ok(self
-            .assignments
-            .iter()
-            .filter(|item| item.course_id == course_id)
-            .cloned()
-            .collect())
-    }
-
-    async fn grades(&self) -> Result<Vec<Grade>> {
-        Ok(self.grades.clone())
+    async fn assignments(&self, course_id: &str) -> Result<AssignmentFeed> {
+        Ok(AssignmentFeed {
+            rows: self
+                .assignments
+                .iter()
+                .filter(|item| item.course_id == course_id)
+                .cloned()
+                .collect(),
+            ..Default::default()
+        })
     }
 
     async fn course_table(&self) -> Result<Vec<CourseTableEntry>> {

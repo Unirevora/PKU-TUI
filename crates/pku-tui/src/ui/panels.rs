@@ -17,7 +17,7 @@ pub fn help_lines<'a, D: DataSource>(app: &'a App<D>, theme: &Theme) -> Vec<Line
     for (keys, action) in [
         ("", "浏览"),
         ("Ctrl+P / :", "打开命令面板，输入 PKU3B 命令或搜索操作"),
-        ("1–9 / 0 / ?", "切换功能页、设置与帮助"),
+        ("1–8 / 0 / ?", "切换功能页、设置与帮助"),
         ("Tab / Shift-Tab", "下一页、上一页"),
         ("← / → / Home", "课表上一周、下一周、全部周次"),
         ("Y / 鼠标拖选", "复制正文、拖选松开自动复制"),
@@ -28,6 +28,7 @@ pub fn help_lines<'a, D: DataSource>(app: &'a App<D>, theme: &Theme) -> Vec<Line
         ("Enter / Esc", "展开详情、返回"),
         ("PgUp / PgDn", "翻动列表或已展开的详情"),
         ("/", "筛选当前列表，清空后回车恢复全部"),
+        ("2 → / 已评分", "在作业里查看已公布的成绩"),
         ("", "操作"),
         ("Space / s", "执行当前页的主要操作"),
         ("d / x", "下载、停止任务"),

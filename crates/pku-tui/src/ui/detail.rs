@@ -251,21 +251,31 @@ fn build_lines<'a, D: DataSource>(app: &'a App<D>, theme: &Theme) -> Vec<Line<'a
         View::Assignments => {
             if let Some(item) = app.visible_assignments().get(app.selected_index()) {
                 lines.push(Line::styled(item.title.as_str(), theme.title_style()));
-                push_field(
-                    &mut lines,
-                    "截止",
-                    item.deadline.as_deref().unwrap_or("—"),
-                    theme,
-                );
-                let status = if item.submitted {
-                    Span::styled("已提交", theme.success_style())
-                } else {
-                    Span::styled("未提交  ·  仅支持文件提交", theme.warning_style())
-                };
-                lines.push(Line::from(vec![
-                    Span::styled("状态：", theme.muted_style()),
-                    status,
-                ]));
+                if !item.grade_only() {
+                    push_field(
+                        &mut lines,
+                        "截止",
+                        item.deadline.as_deref().unwrap_or("—"),
+                        theme,
+                    );
+                    let status = if item.submitted {
+                        Span::styled("已提交", theme.accent_soft_style())
+                    } else if item.grade.is_some() {
+                        Span::styled("未查到提交记录", theme.muted_style())
+                    } else {
+                        Span::styled("未提交  ·  仅支持文件提交", theme.warning_style())
+                    };
+                    lines.push(Line::from(vec![
+                        Span::styled("状态：", theme.muted_style()),
+                        status,
+                    ]));
+                }
+                if let Some(grade) = &item.grade {
+                    lines.push(Line::from(vec![
+                        Span::styled("成绩：", theme.muted_style()),
+                        Span::styled(format!("已评分  ·  {}", grade.label()), theme.grade_style()),
+                    ]));
+                }
                 if let Some(course) = app.courses.iter().find(|c| c.id == item.course_id) {
                     push_field(
                         &mut lines,
@@ -306,32 +316,6 @@ fn build_lines<'a, D: DataSource>(app: &'a App<D>, theme: &Theme) -> Vec<Line<'a
                     push_field(&mut lines, "链接", url, theme);
                 }
                 push_attachments(&mut lines, &item.attachments, theme);
-            }
-        }
-        View::Grades => {
-            if let Some(item) = app.visible_grades().get(app.selected_index()) {
-                lines.push(Line::styled(
-                    item.course_title.as_str(),
-                    theme.title_style(),
-                ));
-                push_field(
-                    &mut lines,
-                    "学期",
-                    item.term.as_deref().unwrap_or("—"),
-                    theme,
-                );
-                push_field(
-                    &mut lines,
-                    "等级",
-                    item.grade.as_deref().unwrap_or("—"),
-                    theme,
-                );
-                push_field(
-                    &mut lines,
-                    "分数",
-                    item.score.as_deref().unwrap_or("—"),
-                    theme,
-                );
             }
         }
         View::Enrollment => {

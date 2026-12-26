@@ -75,16 +75,36 @@ pub struct Assignment {
     pub title: String,
     pub deadline: Option<String>,
     pub submitted: bool,
+    pub grade: Option<Grade>,
     pub body: Vec<String>,
     pub attachments: Vec<Attachment>,
 }
 
+impl Assignment {
+    pub fn grade_only(&self) -> bool {
+        self.grade.as_ref().is_some_and(|grade| grade.standalone)
+    }
+
+    pub fn can_submit(&self) -> bool {
+        !self.submitted && self.grade.is_none()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Grade {
-    pub course_title: String,
-    pub term: Option<String>,
-    pub grade: Option<String>,
-    pub score: Option<String>,
+    pub score: String,
+    pub possible: Option<String>,
+    /// A gradebook entry with no unambiguous assignment, e.g. a midterm exam.
+    pub standalone: bool,
+}
+
+impl Grade {
+    pub fn label(&self) -> String {
+        match &self.possible {
+            Some(max) => format!("{} / {max}", self.score),
+            None => self.score.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

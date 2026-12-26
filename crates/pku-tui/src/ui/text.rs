@@ -210,7 +210,20 @@ pub fn copy_body<D: DataSource>(app: &mut App<D>) {
             .visible_announcements()
             .get(i)
             .map(|r| r.body.join("\n")),
-        View::Assignments => app.visible_assignments().get(i).map(|r| r.body.join("\n")),
+        View::Assignments => app.visible_assignments().get(i).map(|r| {
+            if let Some(grade) = &r.grade
+                && r.body.is_empty()
+            {
+                format!(
+                    "{} · {}\n{}",
+                    app.course_name(&r.course_id),
+                    r.title,
+                    grade.label()
+                )
+            } else {
+                r.body.join("\n")
+            }
+        }),
         View::CourseContent => app
             .visible_contents()
             .get(i)

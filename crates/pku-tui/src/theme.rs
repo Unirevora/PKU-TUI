@@ -205,6 +205,10 @@ impl Theme {
         Style::default().fg(self.success)
     }
 
+    pub fn grade_style(&self) -> Style {
+        self.success_style().add_modifier(Modifier::BOLD)
+    }
+
     pub fn warning_style(&self) -> Style {
         Style::default().fg(self.warning)
     }

@@ -33,10 +33,10 @@ pub(super) fn positions(area: Rect) -> (u16, Vec<(View, Rect)>) {
         if width == 0 {
             break;
         }
-        if view == View::Grades && wrap_groups {
+        if view == View::CourseTable && wrap_groups {
             x = 1;
             y += 1;
-        } else if view == View::Grades {
+        } else if view == View::CourseTable {
             x += separator;
         }
         if view == View::Tasks {
@@ -72,7 +72,7 @@ pub fn render<D: DataSource>(frame: &mut Frame, layout: &UiLayout, app: &App<D>,
         },
     );
     for (i, &(view, rect)) in layout.tab_items.iter().enumerate() {
-        if view == View::Grades && rect.x >= layout.tab_items[i - 1].1.right() + 3 {
+        if view == View::CourseTable && rect.x >= layout.tab_items[i - 1].1.right() + 3 {
             frame.render_widget(
                 Span::styled("│", theme.border_style()),
                 Rect::new(rect.x - 2, rect.y, 1, 1),

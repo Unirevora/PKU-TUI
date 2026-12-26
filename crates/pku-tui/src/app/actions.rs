@@ -291,17 +291,17 @@ impl<D: DataSource> App<D> {
                 .get(self.selected_index())
                 .and_then(|item| item.attachments.first())
                 .map(|_| UiButton::DownloadAttachment),
-            View::Assignments => {
-                self.visible_assignments()
-                    .get(self.selected_index())
-                    .map(|item| {
-                        if item.submitted {
-                            UiButton::DownloadSubmission
-                        } else {
-                            UiButton::SubmitAssignment
-                        }
-                    })
-            }
+            View::Assignments => self
+                .visible_assignments()
+                .get(self.selected_index())
+                .filter(|item| item.submitted || item.can_submit())
+                .map(|item| {
+                    if item.submitted {
+                        UiButton::DownloadSubmission
+                    } else {
+                        UiButton::SubmitAssignment
+                    }
+                }),
             View::CourseContent => {
                 self.visible_contents()
                     .get(self.selected_index())

@@ -7,20 +7,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::campus::api::Client;
-use crate::campus::api::blackboard::{
-    Blackboard, CourseContentKind as UpstreamContentKind, CourseHandle,
-};
+use crate::campus::api::blackboard::{Blackboard, CourseEnrollment, CourseHandle};
 use crate::campus::config::{self, Config, ConfigAttrs};
 use crate::campus::utils;
 use anyhow::{Context, Result, bail};
 use futures_channel::mpsc::UnboundedSender;
 
-use crate::data::DataSource;
+use crate::data::{AssignmentFeed, DataSource};
 use crate::domain::{
-    Announcement, Assignment, Attachment, AutoEnrollStatus, Course, CourseContentItem,
-    CourseTableEntry, EnrollmentCourse, Grade, LoginOutcome, Replay, SettingsState, TaCourse,
-    TaGradeTask, TaskEvent, TaskKind, TaskProgress, TaskRequest, TaskStatus, ThesisItem,
-    ThesisState, split_course_term,
+    Announcement, Attachment, AutoEnrollStatus, Course, CourseContentItem, CourseTableEntry,
+    EnrollmentCourse, LoginOutcome, Replay, SettingsState, TaCourse, TaGradeTask, TaskEvent,
+    TaskKind, TaskProgress, TaskRequest, TaskStatus, ThesisItem, ThesisState, split_course_term,
 };
 
 mod assignment;
@@ -118,6 +115,11 @@ pub(crate) async fn build_client(enable_cache: bool, username: &str) -> Result<C
     builder.build().await.context("创建校园网络客户端失败")
 }
 
+struct CourseInfo {
+    user_id: String,
+    enrollments: HashMap<String, CourseEnrollment>,
+}
+
 #[derive(Clone)]
 pub struct RealDataSource {
     config_path: PathBuf,
@@ -127,7 +129,7 @@ pub struct RealDataSource {
     blackboard: Option<Rc<Blackboard>>,
     thesis_session: thesis::Session,
     courses: Vec<CourseHandle>,
-    course_info: HashMap<String, (String, Option<String>)>,
+    course_info: Option<Rc<CourseInfo>>,
     otp: Option<String>,
     otp_required: Option<bool>,
     session_valid: Option<bool>,
@@ -143,7 +145,7 @@ impl RealDataSource {
             blackboard: None,
             thesis_session: Default::default(),
             courses: Vec::new(),
-            course_info: HashMap::new(),
+            course_info: None,
             otp: None,
             otp_required: None,
             session_valid: None,
@@ -232,46 +234,42 @@ impl RealDataSource {
         Ok(LoginOutcome::Success)
     }
 
-    async fn fetch_course_info(
-        blackboard: &Blackboard,
-    ) -> HashMap<String, (String, Option<String>)> {
-        let mut info = HashMap::new();
-        let user_id = match blackboard.user_info_id().await {
-            Ok(user_id) => user_id,
-            Err(err) => {
-                log::warn!("fetch user info for course titles failed: {err:#}");
-                return info;
-            }
-        };
-        match blackboard.user_courses(&user_id).await {
-            Ok(enrollments) => {
-                for enrollment in enrollments {
-                    if let Some(course) = enrollment.course {
-                        info.insert(
-                            enrollment.course_id,
-                            (course.name, course.term.map(|term| term.name)),
-                        );
-                    }
-                }
-            }
-            Err(err) => log::warn!("fetch course titles failed: {err:#}"),
+    async fn fetch_course_info(blackboard: &Blackboard) -> Option<Rc<CourseInfo>> {
+        let result: Result<_> = async {
+            let user_id = blackboard.user_info_id().await?;
+            let enrollments = blackboard
+                .user_courses(&user_id)
+                .await?
+                .into_iter()
+                .map(|item| (item.course_id.clone(), item))
+                .collect();
+            Ok(Rc::new(CourseInfo {
+                user_id,
+                enrollments,
+            }))
         }
-        info
+        .await;
+        result
+            .inspect_err(|err| log::warn!("course info unavailable: {err:#}"))
+            .ok()
     }
 
     fn map_course(&self, handle: &CourseHandle) -> Course {
         let (fallback_title, fallback_term) = split_course_term(handle.long_title());
-        let (title, term) = match self.course_info.get(handle.id()) {
-            Some((title, term)) => (
-                title.clone(),
-                term.as_deref()
-                    .map(str::trim)
-                    .filter(|term| !term.is_empty())
-                    .or(fallback_term)
-                    .map(str::to_owned),
-            ),
-            None => (fallback_title.to_owned(), fallback_term.map(str::to_owned)),
-        };
+        let brief = self
+            .course_info
+            .as_ref()
+            .and_then(|info| info.enrollments.get(handle.id()))
+            .and_then(|entry| entry.course.as_ref());
+        let title = brief
+            .map_or(fallback_title, |course| &course.name)
+            .to_owned();
+        let term = brief
+            .and_then(|course| course.term.as_ref())
+            .map(|term| term.name.trim())
+            .filter(|term| !term.is_empty())
+            .or(fallback_term)
+            .map(str::to_owned);
         Course {
             id: handle.id().to_owned(),
             title,
@@ -338,85 +336,8 @@ impl DataSource for RealDataSource {
             .collect())
     }
 
-    async fn assignments(&self, course_id: &str) -> Result<Vec<Assignment>> {
-        let course = self.course_handle(course_id)?.get().await?;
-        let mut stream = course.content_stream();
-        let mut contents = Vec::new();
-        while let Some(batch) = stream.next_batch().await {
-            contents.extend(batch);
-        }
-        if stream.num_failed() > 0 {
-            log::warn!(
-                "{} content pages failed for {course_id}; assignments may be incomplete",
-                stream.num_failed()
-            );
-        }
-
-        let mut assignments = Vec::new();
-        for data in contents {
-            let content = course.build_content(data);
-            if !matches!(content.kind(), UpstreamContentKind::Assignment) {
-                continue;
-            }
-            let Some(handle) = content.into_assignment_opt() else {
-                continue;
-            };
-            let id = handle.id();
-            let assignment = handle
-                .get()
-                .await
-                .with_context(|| format!("fetch assignment {id}"))?;
-            assignments.push(Assignment {
-                id,
-                course_id: course_id.to_owned(),
-                title: assignment.title().to_owned(),
-                deadline: assignment
-                    .deadline()
-                    .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
-                    .or_else(|| assignment.deadline_raw().map(str::to_owned)),
-                submitted: assignment.last_attempt().is_some(),
-                body: assignment.descriptions().to_vec(),
-                attachments: map_attachments(assignment.attachments()),
-            });
-        }
-        Ok(assignments)
-    }
-
-    async fn grades(&self) -> Result<Vec<Grade>> {
-        let blackboard = self.blackboard()?;
-        let user_id = blackboard.user_info_id().await.context("fetch user info")?;
-        let mut enrollments = blackboard
-            .user_courses(&user_id)
-            .await
-            .context("fetch enrollments")?;
-        enrollments.retain(|enrollment| enrollment.course_role_id == "Student");
-
-        let mut grades = Vec::new();
-        for enrollment in enrollments {
-            let detail = match blackboard.course_detail(&enrollment.course_id).await {
-                Ok(detail) => detail,
-                Err(err) => {
-                    log::warn!("skip course {}: {err:#}", enrollment.course_id);
-                    continue;
-                }
-            };
-            if !detail.data().is_available() {
-                continue;
-            }
-            for record in detail.all_grades().await? {
-                let Some(score) = record.score else {
-                    continue;
-                };
-                let (title, term) = split_course_term(&record.course_name);
-                grades.push(Grade {
-                    course_title: title.to_owned(),
-                    term: term.map(str::to_owned),
-                    grade: Some(record.column_name),
-                    score: Some(format!("{score:.1}")),
-                });
-            }
-        }
-        Ok(grades)
+    async fn assignments(&self, course_id: &str) -> Result<AssignmentFeed> {
+        assignment::list(self, course_id).await
     }
 
     async fn course_table(&self) -> Result<Vec<CourseTableEntry>> {
@@ -444,12 +365,8 @@ impl DataSource for RealDataSource {
         }
         match self.blackboard()?.get_courses(true).await {
             Ok(courses) => {
-                let info = match self.blackboard.as_deref() {
-                    Some(blackboard) => Self::fetch_course_info(blackboard).await,
-                    None => HashMap::new(),
-                };
+                self.course_info = Self::fetch_course_info(self.blackboard()?).await;
                 self.courses = courses;
-                self.course_info.extend(info);
                 Ok(())
             }
             Err(err) => {

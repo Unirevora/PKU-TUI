@@ -64,7 +64,7 @@ impl<D: DataSource> App<D> {
             KeyCode::Esc => self.handle_escape(),
             KeyCode::Tab => self.navigate(self.view.next()),
             KeyCode::BackTab => self.navigate(self.view.prev()),
-            KeyCode::Char(ch @ '1'..='9') => {
+            KeyCode::Char(ch @ '1'..='8') => {
                 let index = ch as usize - '1' as usize;
                 match View::TAB_VIEWS.get(index).copied() {
                     Some(view) => self.navigate(view),

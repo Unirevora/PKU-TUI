@@ -3,17 +3,20 @@ use crate::app::{App, View};
 use crate::data::{DataSource, collect_courses};
 use crate::domain::{
     Announcement, Assignment, AutoEnrollStatus, Course, CourseContentItem, CourseTableEntry,
-    EnrollmentCourse, Grade, Replay, SettingsState, TaCourse, TaGradeTask, ThesisState,
+    EnrollmentCourse, Replay, SettingsState, TaCourse, TaGradeTask, ThesisState,
 };
 use anyhow::{Context, Result};
 
 pub(super) enum ViewData {
     Courses(Vec<Course>),
     Announcements(Vec<Announcement>, usize),
-    Assignments(Vec<Assignment>, usize),
+    Assignments {
+        rows: Vec<Assignment>,
+        incomplete: usize,
+        grades_incomplete: usize,
+    },
     Contents(Vec<CourseContentItem>),
     Replays(Vec<Replay>),
-    Grades(Vec<Grade>),
     Table(Vec<CourseTableEntry>),
     Enrollment(Vec<EnrollmentCourse>, AutoEnrollStatus),
     TaCourses(Vec<TaCourse>),
@@ -36,18 +39,21 @@ pub(super) async fn load_view<D: DataSource>(
                 source.announcements(&id).await
             })
             .await?;
-            ViewData::Announcements(items, failed)
+            ViewData::Announcements(items.into_iter().flatten().collect(), failed)
         }
         View::Assignments => {
-            let (items, failed) = collect_courses(source.courses().await?, |id| async move {
+            let (feeds, failed) = collect_courses(source.courses().await?, |id| async move {
                 source.assignments(&id).await
             })
             .await?;
-            ViewData::Assignments(items, failed)
+            ViewData::Assignments {
+                incomplete: failed + feeds.iter().filter(|feed| feed.incomplete).count(),
+                grades_incomplete: feeds.iter().filter(|feed| feed.grades_incomplete).count(),
+                rows: feeds.into_iter().flat_map(|feed| feed.rows).collect(),
+            }
         }
         View::CourseContent => ViewData::Contents(source.course_contents(scoped_course()?).await?),
         View::Downloads => ViewData::Replays(source.replays(scoped_course()?).await?),
-        View::Grades => ViewData::Grades(source.grades().await?),
         View::CourseTable => ViewData::Table(source.course_table().await?),
         View::Enrollment => ViewData::Enrollment(
             source.enrollment_courses().await?,
@@ -79,13 +85,25 @@ pub(super) fn apply_view_data<D: DataSource>(
             report("公告", failed);
             app.set_announcements(items);
         }
-        ViewData::Assignments(items, failed) => {
-            report("作业", failed);
-            app.set_assignments(items);
+        ViewData::Assignments {
+            rows,
+            incomplete,
+            grades_incomplete,
+        } => {
+            let mut errors = Vec::new();
+            if incomplete > 0 {
+                errors.push(format!("{incomplete} 门课的作业"));
+            }
+            if grades_incomplete > 0 {
+                errors.push(format!("{grades_incomplete} 门课的成绩"));
+            }
+            if !errors.is_empty() {
+                app.push_status(format!("{}可能不完整，按 r 重试", errors.join("、")));
+            }
+            app.set_assignments(rows);
         }
         ViewData::Contents(items) => app.set_contents_for(course_id, items),
         ViewData::Replays(items) => app.set_replays_for(course_id, items),
-        ViewData::Grades(items) => app.set_grades(items),
         ViewData::Table(items) => app.set_course_table(items),
         ViewData::Enrollment(items, status) => {
             app.set_enrollment(items);

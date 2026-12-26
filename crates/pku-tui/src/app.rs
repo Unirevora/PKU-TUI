@@ -4,7 +4,7 @@ use std::marker::PhantomData;
 use crate::data::DataSource;
 use crate::domain::{
     Announcement, Assignment, AutoEnrollStatus, Course, CourseContentItem, CourseTableEntry,
-    EnrollmentCourse, Grade, LoginOutcome, Replay, SettingsState, TaCourse, TaGradeTask, TaskEvent,
+    EnrollmentCourse, LoginOutcome, Replay, SettingsState, TaCourse, TaGradeTask, TaskEvent,
     TaskId, TaskProgress, TaskRecord, TaskRequest, ThesisItem, ThesisState,
 };
 use crate::theme::{Theme, ThemeMode};
@@ -36,7 +36,6 @@ pub struct App<D: DataSource> {
     pub(crate) courses: Vec<Course>,
     pub(crate) announcements: Vec<Announcement>,
     pub(crate) assignments: Vec<Assignment>,
-    pub(crate) grades: Vec<Grade>,
     pub(crate) table: Vec<CourseTableEntry>,
     pub(crate) contents: Vec<CourseContentItem>,
     pub(crate) replays: Vec<Replay>,
@@ -116,7 +115,6 @@ impl<D: DataSource> App<D> {
             courses: Vec::new(),
             announcements: Vec::new(),
             assignments: Vec::new(),
-            grades: Vec::new(),
             table: Vec::new(),
             contents: Vec::new(),
             replays: Vec::new(),
@@ -633,15 +631,13 @@ impl<D: DataSource> App<D> {
 
     pub fn set_assignments(&mut self, mut items: Vec<Assignment>) {
         items.sort_by_cached_key(|item| {
-            time_key(item.deadline.as_deref()).unwrap_or(chrono::NaiveDateTime::MAX)
+            (
+                item.grade_only(),
+                time_key(item.deadline.as_deref()).unwrap_or(chrono::NaiveDateTime::MAX),
+            )
         });
         self.assignments = items;
         self.rows_changed(View::Assignments);
-    }
-
-    pub fn set_grades(&mut self, grades: Vec<Grade>) {
-        self.grades = grades;
-        self.rows_changed(View::Grades);
     }
 
     pub fn set_course_table(&mut self, mut table: Vec<CourseTableEntry>) {

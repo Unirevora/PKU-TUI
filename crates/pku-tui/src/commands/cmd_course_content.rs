@@ -84,7 +84,8 @@ async fn get_contents(
     };
 
     let data = match utils::with_cache(
-        &format!("course_contents_of_{}", c.meta().id()),
+        &c.client()
+            .scoped_cache_key(&format!("course_contents_of_{}", c.meta().id())),
         c.client().cache_ttl(),
         fut,
     )

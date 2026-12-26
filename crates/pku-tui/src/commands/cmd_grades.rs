@@ -25,6 +25,8 @@ pub async fn run(cmd: CommandGrades, ctx: &CommandCtx<'_>) -> anyhow::Result<()>
     enrollments.retain(|e| e.course_role_id == "Student");
 
     let mut all_grades = Vec::new();
+    let mut latest_term = String::new();
+    let mut failures = 0;
     let total = enrollments.len();
 
     for (i, enrollment) in enrollments.iter().enumerate() {
@@ -33,6 +35,7 @@ pub async fn run(cmd: CommandGrades, ctx: &CommandCtx<'_>) -> anyhow::Result<()>
         let detail = match b.course_detail(&enrollment.course_id).await {
             Ok(d) => d,
             Err(e) => {
+                failures += 1;
                 log::error!("error fetching course detail: {e}");
                 continue;
             }
@@ -42,34 +45,46 @@ pub async fn run(cmd: CommandGrades, ctx: &CommandCtx<'_>) -> anyhow::Result<()>
             continue;
         }
 
-        all_grades.extend(detail.all_grades().await?);
+        let term = extract_term(detail.data().name());
+        if term > latest_term.as_str() {
+            latest_term = term.to_owned();
+        }
+        match detail.all_grades(&user_id).await {
+            Ok((grades, failed)) => {
+                failures += usize::from(failed > 0);
+                all_grades.extend(grades);
+            }
+            Err(err) => {
+                failures += 1;
+                log::warn!("gradebook unavailable: {err:#}");
+            }
+        }
     }
 
-    sp.finish_with_message("done.");
-    print_grades(&all_grades, cmd.all_term).await?;
-    Ok(())
+    sp.finish_and_clear();
+    all_grades.retain(|g| {
+        g.score.is_some() && (cmd.all_term || extract_term(&g.course_name) == latest_term)
+    });
+    if failures > 0 {
+        anyhow::ensure!(
+            !all_grades.is_empty(),
+            "{failures} 门课的成绩未能完整读取，请稍后重试"
+        );
+        eprintln!("{failures} 门课的成绩可能不完整，请稍后重试");
+    }
+    print_grades(&all_grades).await
 }
 
-async fn print_grades(grades: &[GradeRecord], all_term: bool) -> anyhow::Result<()> {
+async fn print_grades(grades: &[GradeRecord]) -> anyhow::Result<()> {
     if grades.is_empty() {
         println!("暂无成绩数据");
         return Ok(());
     }
 
-    let latest_term = grades
-        .iter()
-        .map(|g| extract_term(&g.course_name))
-        .max()
-        .unwrap_or("")
-        .to_string();
-
     let mut courses: Vec<&str> = Vec::new();
     let mut course_map: std::collections::HashMap<&str, Vec<&GradeRecord>> =
         std::collections::HashMap::new();
     for g in grades {
-        if !all_term && extract_term(&g.course_name) != latest_term {
-            continue;
-        }
         if !course_map.contains_key(g.course_name.as_str()) {
             courses.push(&g.course_name);
         }
@@ -93,16 +108,14 @@ async fn print_grades(grades: &[GradeRecord], all_term: bool) -> anyhow::Result<
         displayed += 1;
         writeln!(outbuf, "{BL}{B}{course_name}{B:#}{BL:#}")?;
         for item in items {
-            if item.score.is_none() {
+            let Some(score) = item.score else {
                 continue;
-            }
-            write!(outbuf, "{D}*{D:#} {} ", item.column_name)?;
-            match item.score {
-                Some(s) => write!(outbuf, "{GR}{:.1}{GR:#}", s)?,
-                None => write!(outbuf, "{D}--{D:#}")?,
             };
-            if item.possible > 0.0 {
-                write!(outbuf, "{D} / {:.0}{D:#}", item.possible)?;
+            write!(outbuf, "{D}*{D:#} {} {GR}{score}{GR:#}", item.column.name)?;
+            if let Some(max) = &item.column.score
+                && max.possible > 0.0
+            {
+                write!(outbuf, "{D} / {}{D:#}", max.possible)?;
             }
             writeln!(outbuf)?;
         }
