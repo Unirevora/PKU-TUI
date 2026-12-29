@@ -308,10 +308,10 @@ impl<D: DataSource> App<D> {
                     .and_then(|content| {
                         if content.kind == CourseContentKind::Video && content.url.is_some() {
                             Some(UiButton::DownloadReplay)
+                        } else if content.file_count() > 0 {
+                            Some(UiButton::DownloadContent)
                         } else {
-                            (content.kind == CourseContentKind::File
-                                || !content.attachments.is_empty())
-                            .then_some(UiButton::DownloadAttachment)
+                            content.has_text().then_some(UiButton::SaveContentText)
                         }
                     })
             }
@@ -428,6 +428,10 @@ impl<D: DataSource> App<D> {
             UiButton::DownloadReplay => {
                 let request = self.download_replay_request();
                 self.run_or_status(request, "没有可下载的回放")
+            }
+            UiButton::DownloadContent | UiButton::SaveContentText => {
+                let request = self.download_content_request();
+                self.run_or_status(request, "这条内容没有可保存的文件或正文")
             }
             UiButton::DownloadAttachment => {
                 let request = self.download_attachment_request();

@@ -280,6 +280,8 @@ pub enum AppAction {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiButton {
     DownloadReplay,
+    DownloadContent,
+    SaveContentText,
     DownloadAttachment,
     DownloadSubmission,
     SubmitAssignment,
@@ -312,6 +314,8 @@ impl UiButton {
     pub fn label(self) -> &'static str {
         match self {
             UiButton::DownloadReplay => "下载回放",
+            UiButton::DownloadContent => "下载内容",
+            UiButton::SaveContentText => "保存正文",
             UiButton::DownloadAttachment => "下载附件",
             UiButton::DownloadSubmission => "下载本人提交",
             UiButton::SubmitAssignment => "提交作业",

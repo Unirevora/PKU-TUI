@@ -386,6 +386,7 @@ fn task_conflict(running: &TaskRequest, next: &TaskRequest) -> bool {
         | (SelectCourse | AutoEnroll, SelectCourse | AutoEnroll) => true,
         (DownloadReplay, DownloadReplay) => running.target_id == next.target_id,
         (SubmitAssignment, SubmitAssignment)
+        | (DownloadContent(_), DownloadContent(_))
         | (TaUploadGrades, TaUploadGrades)
         | (TaDownloadGrades, TaDownloadGrades)
         | (DownloadSubmission, DownloadSubmission) => {

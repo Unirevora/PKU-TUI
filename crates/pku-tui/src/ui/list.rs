@@ -7,7 +7,7 @@ use std::borrow::Cow;
 
 use crate::app::{App, View, course_teacher_label, course_term_label};
 use crate::data::DataSource;
-use crate::domain::CourseContentKind;
+use crate::domain::{CourseContentKind, TaskStatus};
 use crate::theme::Theme;
 
 use super::layout::{self, UiLayout};
@@ -252,20 +252,33 @@ fn row_text<'a, D: DataSource>(
         }
         View::CourseContent => {
             let item = app.visible_contents().get(index).unwrap();
-            (
-                &item.title,
-                item.summary
-                    .as_deref()
-                    .unwrap_or("无摘要")
-                    .lines()
-                    .next()
-                    .unwrap_or_default()
-                    .into(),
-                Some((
-                    content_kind_label(item.kind).into(),
-                    theme.accent_soft_style(),
-                )),
-            )
+            let label = content_kind_label(item.kind);
+            let files = item.file_count();
+            let status = match app.content_task(item).map(|task| task.status) {
+                Some(TaskStatus::Done) => (
+                    if files == 0 { "已保存" } else { "已下载" }.into(),
+                    theme.success_style(),
+                ),
+                Some(TaskStatus::Failed) => ("下载失败".into(), theme.error_style()),
+                Some(TaskStatus::Cancelled) => ("已停止".into(), theme.warning_style()),
+                Some(_) => ("下载中".into(), theme.warning_style()),
+                None if files > 0 => (format!("{files} 个文件").into(), theme.accent_soft_style()),
+                None if item.kind == CourseContentKind::Document && item.has_text() => {
+                    ("正文".into(), theme.accent_soft_style())
+                }
+                None => (label.into(), theme.muted_style()),
+            };
+            let subtitle = item
+                .summary
+                .as_deref()
+                .and_then(|s| s.lines().next())
+                .or_else(|| item.attachments.first().map(|a| a.name.as_str()))
+                .unwrap_or(if item.kind == CourseContentKind::File {
+                    "教学网文件"
+                } else {
+                    ""
+                });
+            (&item.title, subtitle.into(), Some(status))
         }
         View::Downloads => {
             let item = app.visible_replays().get(index).unwrap();
@@ -351,6 +364,7 @@ fn row_text<'a, D: DataSource>(
 pub fn content_kind_label(kind: CourseContentKind) -> &'static str {
     match kind {
         CourseContentKind::File => "文件",
+        CourseContentKind::Folder => "文件夹",
         CourseContentKind::Document => "文档",
         CourseContentKind::Video => "视频",
         CourseContentKind::Assignment => "作业",

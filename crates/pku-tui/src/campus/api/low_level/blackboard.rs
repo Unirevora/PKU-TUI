@@ -275,11 +275,11 @@ impl LowLevelClient {
         Ok(rbody)
     }
 
-    pub async fn bb_course_content_file_uri(
+    pub async fn bb_course_content_file(
         &self,
         course_id: &str,
         content_id: &str,
-    ) -> anyhow::Result<String> {
+    ) -> anyhow::Result<cyper::Response> {
         let res = self
             .http_client
             .get(BB_CONTENT_FILE)?
@@ -292,13 +292,45 @@ impl LowLevelClient {
             .send()
             .await?;
 
-        let body = res.text().await?;
-        let loc = extract_document_location(&body)?;
-        log::debug!("redirected to {}", crate::campus::http::log_url(loc));
+        // Blackboard may return a launch page, an HTTP redirect, or the file itself.
+        let res = if res.status().is_success()
+            && (is_html_page(&res)
+                || (!res.headers().contains_key(http::header::CONTENT_TYPE)
+                    && !res
+                        .headers()
+                        .contains_key(http::header::CONTENT_DISPOSITION)))
+        {
+            let base = res.url().clone();
+            let body = res.text().await?;
+            let url = file_redirect(&base, extract_document_location(&body)?)?;
+            self.get_by_uri(url.as_str()).await?
+        } else {
+            res
+        };
+        self.follow_course_file(res).await
+    }
 
-        let res = self.get_by_uri(loc).await?;
-        let loc = extract_redirect_url(&res)?;
-        Ok(loc.to_owned())
+    pub(crate) async fn follow_course_file(
+        &self,
+        mut res: cyper::Response,
+    ) -> anyhow::Result<cyper::Response> {
+        for _ in 0..5 {
+            if !res.status().is_redirection() {
+                break;
+            }
+            let url = file_redirect(res.url(), extract_redirect_url(&res)?)?;
+            res = self.get_by_uri(url.as_str()).await?;
+        }
+        anyhow::ensure!(
+            res.status() == http::StatusCode::OK,
+            "教学网文件请求失败（{}）",
+            res.status()
+        );
+        anyhow::ensure!(
+            !is_html_page(&res),
+            "教学网返回了网页，请检查登录状态和文件权限"
+        );
+        Ok(res)
     }
 }
 
@@ -489,9 +521,37 @@ impl LowLevelClient {
     }
 }
 
+fn file_redirect(base: &url::Url, location: &str) -> anyhow::Result<url::Url> {
+    let url = base.join(location)?;
+    anyhow::ensure!(
+        url.origin() == base.origin() && url.username().is_empty() && url.password().is_none(),
+        "文件链接跳转到了其他站点"
+    );
+    Ok(url)
+}
+
+fn is_html_page(res: &cyper::Response) -> bool {
+    !res.headers()
+        .contains_key(http::header::CONTENT_DISPOSITION)
+        && res
+            .headers()
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|header| header.to_str().ok())
+            .is_some_and(|value| {
+                value
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .eq_ignore_ascii_case("text/html")
+            })
+}
+
 /// 取出文件条目页面里 `document.location = '...';` 跳转的目标地址
 fn extract_document_location(body: &str) -> anyhow::Result<&str> {
-    let re = regex::Regex::new(r#"document\.location = '(.*?)';"#).unwrap();
+    let re =
+        regex::Regex::new(r#"(?:document|window)\.location(?:\.href)?\s*=\s*['"]([^'"]+)['"]"#)
+            .unwrap();
     let caps = re
         .captures(body)
         .context("file redirect not found in page (the login session may have expired)")?;
@@ -509,6 +569,13 @@ mod tests {
             extract_document_location(body).unwrap(),
             "/bbcswebdav/pid-1/xid-2"
         );
+        assert_eq!(
+            extract_document_location(r#"window.location.href="/bbcswebdav/file""#).unwrap(),
+            "/bbcswebdav/file"
+        );
+        let base = url::Url::parse(BB_CONTENT_FILE).unwrap();
+        assert!(file_redirect(&base, "//example.org/elsewhere").is_err());
+        assert!(file_redirect(&base, "/bbcswebdav/file").is_ok());
     }
 
     #[test]

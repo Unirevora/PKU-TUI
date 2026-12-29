@@ -308,11 +308,36 @@ fn build_lines<'a, D: DataSource>(app: &'a App<D>, theme: &Theme) -> Vec<Line<'a
                         theme,
                     );
                 }
+                if let Some(task) = app.content_task(item) {
+                    let style = match task.status {
+                        crate::domain::TaskStatus::Done => theme.success_style(),
+                        crate::domain::TaskStatus::Failed => theme.error_style(),
+                        _ => theme.warning_style(),
+                    };
+                    lines.push(Line::styled(
+                        task.message.as_deref().unwrap_or(task.status.label()),
+                        style,
+                    ));
+                } else if item.file_count() > 1 {
+                    lines.push(Line::styled(
+                        format!("将下载全部 {} 个文件", item.file_count()),
+                        theme.accent_soft_style(),
+                    ));
+                } else if item.file_count() == 0 && item.has_text() {
+                    lines.push(Line::styled("正文将保存为 TXT 文件", theme.muted_style()));
+                } else if item.kind == crate::domain::CourseContentKind::Folder {
+                    lines.push(Line::styled(
+                        "请在列表中选择文件夹内的具体资料",
+                        theme.muted_style(),
+                    ));
+                }
                 if let Some(summary) = &item.summary {
                     lines.push(Line::from(""));
                     lines.extend(summary.split('\n').map(Line::from));
                 }
-                if let Some(url) = &item.url {
+                if item.kind != crate::domain::CourseContentKind::File
+                    && let Some(url) = &item.url
+                {
                     push_field(&mut lines, "链接", url, theme);
                 }
                 push_attachments(&mut lines, &item.attachments, theme);

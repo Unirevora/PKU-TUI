@@ -529,6 +529,9 @@ impl DataSource for RealDataSource {
                 TaskKind::DownloadReplay => {
                     video::download_replay(self, &request, &progress, &cancel).await
                 }
+                TaskKind::DownloadContent(ref files) => {
+                    content::download_content(self, &request, files, &progress, &cancel).await
+                }
                 TaskKind::DownloadAttachment => {
                     content::download_attachment(self, &request, &progress, &cancel).await
                 }

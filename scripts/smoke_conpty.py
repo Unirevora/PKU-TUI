@@ -209,7 +209,12 @@ def smoke(source):
             demo.step("\x1b", "命令面板")
             demo.step("\x1b", "进程调度实验")
             demo.step("0", "加入用户 PATH", "课程学期")
-        print("PASS  demo, : and Ctrl+P, assignments with grades, --help, settings, terminal restore")
+            demo.step("3", "课程大纲", "下载内容")
+            demo.step("jj", "将下载全部 2 个文件", "课后练习.docx")
+            demo.step("d", "演示完成", "已下载")
+            demo.step("j", "保存正文")
+            demo.step(" ", "演示完成", "已保存")
+        print("PASS  demo, : and Ctrl+P, grades, content downloads, --help, settings, terminal restore")
         with conpty(exe, *args) as local:
             local.step("", "初始化配置")
             local.step("\x1b", "命令")

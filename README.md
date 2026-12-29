@@ -1,12 +1,12 @@
 # PKU-TUI
 
-北京大学教学网的非官方终端客户端。在一个窗口里读公告、查看作业和成绩、查课表和下载回放。想直接执行命令时，按 **`Ctrl+P`** 打开命令面板。
+北京大学教学网的非官方终端客户端。在一个窗口里读公告、查看作业和成绩、查课表，下载课件和回放。想直接执行命令时，按 **`Ctrl+P`** 打开命令面板。
 
 Windows 版的交互界面和命令行共用一个 `pku-tui.exe`，无需另外安装 PKU3B。已有的 PKU3B 配置和登录会话可以继续使用。
 
 ![深色主题下的公告列表、正文与附件，使用内置演示数据](docs/previews/news.png)
 
-[浅色作业页](docs/previews/work.png) · [周课表](docs/previews/table.png) · [窄屏日程](docs/previews/agenda.png) · [命令面板](docs/previews/commands.png)
+[浅色作业页](docs/previews/work.png) · [课程内容](docs/previews/content.png) · [周课表](docs/previews/table.png) · [窄屏日程](docs/previews/agenda.png) · [命令面板](docs/previews/commands.png)
 
 ## 快速开始
 
@@ -60,6 +60,16 @@ cargo build --release --locked -p pku-tui
 
 作业页显示本学期的成绩。测验等无法可靠关联到某一份作业的分数会以只读的「课程成绩」列在末尾。要查往期成绩，可在命令面板输入 `grades --all-term`。
 
+### 下载课程内容
+
+按 **`3`** 打开「内容」，用 `F2` 选课，按 `/` 可以搜标题、正文或附件名。选中条目后按 **`d`** 或 **空格**，也可以点详情里的「下载内容」。一次会下载这条内容的主文件和全部附件。文件夹内的条目在列表中单独选择。
+
+![课程内容页选中含两个附件的条目，使用内置演示数据](docs/previews/content.png)
+
+- 文件保存在启动程序时的工作目录。相同文件自动跳过，同名但内容不同的文件会加上 ` (1)` 等后缀。详情和 `F3` 任务页会显示保存位置。
+- 只有正文或普通网页链接时，按同样的键即可「保存正文」，生成以标题命名的 UTF-8 文本文件。外部链接只保存网址。
+- 按 `F3` 查看各文件的处理结果，任务进行时按 `x` 可停止。个别文件失败不会中断其余下载，重试时会保留已保存的文件。列表状态只记录本次运行。`--demo` 模拟下载，不写入磁盘。
+
 ## 命令面板与命令行
 
 按 `Ctrl+P`、`:` 或点击底栏的「命令」。可以搜索「作业」「设置」「切换主题」，也可以直接输入 PKU3B 命令，前缀 `pku3b` 可省略。用 `↑↓` 选择，`Tab` 补全，`Ctrl+U` 清空，`Esc` 返回。包含空格的文件路径请加引号。
@@ -74,12 +84,15 @@ cargo build --release --locked -p pku-tui
 | 查询所有可用学期的成绩 | `g --all-term` | `pku-tui grades --all-term` |
 | 查看公告 | `ann ls` | `pku-tui announcement list` |
 | 列出课程内容 | `cc ls` | `pku-tui cc ls` |
+| 下载指定条目到指定目录 | `cc down <课程ID:内容ID> -o downloads` | `pku-tui cc down <课程ID:内容ID> -o downloads` |
 | 查看个人课表 | `ct` | `pku-tui ct` |
 | 查看回放下载参数 | `v down --help` | `pku-tui video download --help` |
 | 按关键词检索论文 | `th search "城市 规划"` | `pku-tui th search "城市 规划"` |
 | 查看可清理缓存大小 | `cache show` | `pku-tui cache show` |
 
 兼容 PKU3B 0.17.0 的 14 组命令。除表中示例外，还包括 `syllabus`、`ta`、`ttshitu`、`bark`、`init` 和 `config`。在任意命令后加 `--help` 可查看参数与别名。
+
+下载课程内容时，把 `<课程ID:内容ID>` 整体换成 `cc ls` 对应行末尾的标识。需要同时保存附件和正文时可加 `--output-desc 说明.txt`。
 
 - 面板会先检查参数并显示帮助或确认提示。确认后，同一个 exe 在当前终端执行命令，支持交互选择文件和课程。命令结束后按 `Enter` 回到界面。
 - 演示模式只提供页面操作、常用列表预览和命令帮助，不执行真实命令，也不写入 PATH 或界面偏好。

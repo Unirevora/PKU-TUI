@@ -1,16 +1,22 @@
-use std::sync::Arc;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use crate::campus::api::blackboard::CourseContentKind as UpstreamContentKind;
 use crate::campus::filename;
 use anyhow::{Context, Result};
+use compio::io::AsyncWriteExt;
 use futures_channel::mpsc::UnboundedSender;
+use futures_util::StreamExt;
 
-use super::{RealDataSource, check_cancel, emit, outdir, param, snapshot};
+use super::{RealDataSource, check_cancel, emit, outdir, required_param, snapshot};
 use crate::domain::{
-    Attachment, CourseContentItem, CourseContentKind, TaskEvent, TaskProgress, TaskRequest,
-    TaskStatus,
+    Attachment, ContentFile, CourseContentItem, CourseContentKind, TaskEvent, TaskProgress,
+    TaskRequest, TaskStatus,
 };
+
+#[cfg(test)]
+mod tests;
 
 pub(super) async fn list_contents(
     source: &RealDataSource,
@@ -26,6 +32,7 @@ pub(super) async fn list_contents(
                 UpstreamContentKind::Assignment => CourseContentKind::Assignment,
                 UpstreamContentKind::WebLink => CourseContentKind::Link,
                 UpstreamContentKind::File => CourseContentKind::File,
+                UpstreamContentKind::Folder => CourseContentKind::Folder,
                 UpstreamContentKind::Document | UpstreamContentKind::Announcement => {
                     CourseContentKind::Document
                 }
@@ -50,7 +57,7 @@ pub(super) async fn list_contents(
                         url: url.clone(),
                     })
                     .collect(),
-                url: None,
+                url: content.url().map(str::to_owned),
             });
         }
     }
@@ -61,53 +68,177 @@ pub(super) async fn download_attachment(
     source: &RealDataSource,
     request: &TaskRequest,
     progress: &UnboundedSender<TaskEvent>,
-    cancel: &Arc<AtomicBool>,
+    cancel: &AtomicBool,
 ) -> Result<TaskProgress> {
-    let client = source.client.as_ref().context("客户端未初始化")?;
-    let url = match param(request, "url") {
-        Some(url) => url.to_owned(),
-        None => {
-            let course_id = request.course_id.as_ref().context("缺少 course_id")?;
-            let content_id = request.target_id.as_ref().context("缺少 content_id")?;
-            client
-                .bb_course_content_file_uri(course_id, content_id)
-                .await
-                .context("获取课程内容文件链接失败")?
-        }
-    };
-    let name = param(request, "name")
-        .map(filename::sanitize)
-        .unwrap_or_else(|| filename::from_url(&url));
-    let outdir = outdir(request);
-    compio::fs::create_dir_all(&outdir)
+    let file = ContentFile::Attachment(Attachment {
+        name: required_param(request, "name")?.to_owned(),
+        url: required_param(request, "url")?.to_owned(),
+    });
+    download_content(source, request, &[file], progress, cancel).await
+}
+
+pub(super) async fn download_content(
+    source: &RealDataSource,
+    request: &TaskRequest,
+    files: &[ContentFile],
+    progress: &UnboundedSender<TaskEvent>,
+    cancel: &AtomicBool,
+) -> Result<TaskProgress> {
+    check_cancel(cancel)?;
+    anyhow::ensure!(!files.is_empty(), "没有可下载的内容");
+    let dir = std::path::absolute(outdir(request))?;
+    compio::fs::create_dir_all(&dir)
         .await
         .context("创建输出目录失败")?;
-    let dest = outdir.join(filename::sanitize(&name));
-    let redir = param(request, "url").is_some();
+    let total = files.len() as u64;
+    let mut completed = 0;
+    let mut message = String::new();
+    for (index, file) in files.iter().enumerate() {
+        check_cancel(cancel)?;
+        let label = match file {
+            ContentFile::Main { title, .. } => title,
+            ContentFile::Attachment(a) => &a.name,
+            ContentFile::Text { name, .. } => name,
+        };
+        let report = |text: String| {
+            emit(
+                progress,
+                TaskEvent::Progress(snapshot(
+                    &request.id,
+                    TaskStatus::Running,
+                    completed,
+                    Some(total),
+                    Some(format!("{}/{total} · {text}", index + 1)),
+                )),
+            );
+        };
+        report(label.to_owned());
+        let result = download_one(source, request, file, &dir, cancel, report).await;
+        message = match result {
+            Ok(saved) => {
+                completed += 1;
+                saved
+            }
+            Err(error) if error.is::<super::Cancelled>() => return Err(error),
+            Err(error) => format!("{label} 下载失败，{error:#}"),
+        };
+        if total > 1 {
+            emit(
+                progress,
+                TaskEvent::Log {
+                    id: Some(request.id.clone()),
+                    message: message.clone(),
+                },
+            );
+        }
+    }
 
-    emit(
-        progress,
-        TaskEvent::Progress(snapshot(
-            &request.id,
-            TaskStatus::Running,
-            0,
-            Some(1),
-            Some(format!("下载 {name}")),
-        )),
-    );
-    check_cancel(cancel)?;
-    let saved = client
-        .course_attachment_download(&url, &dest, redir)
-        .await
-        .with_context(|| format!("下载附件 {name} 失败"))?;
+    let status = if completed == total {
+        TaskStatus::Done
+    } else {
+        TaskStatus::Failed
+    };
+    if total > 1 {
+        message = if completed == total {
+            format!("{total} 个文件已就绪 · {}", dir.display())
+        } else {
+            format!("已完成 {completed}/{total} 个文件，按 F3 查看失败原因")
+        };
+    }
     Ok(snapshot(
         &request.id,
-        TaskStatus::Done,
-        1,
-        Some(1),
-        Some(saved.map_or_else(
-            || "已存在相同附件，跳过保存".to_owned(),
-            |path| format!("已保存 {}", path.display()),
-        )),
+        status,
+        completed,
+        Some(total),
+        Some(message),
     ))
+}
+
+async fn download_one(
+    source: &RealDataSource,
+    request: &TaskRequest,
+    file: &ContentFile,
+    dir: &Path,
+    cancel: &AtomicBool,
+    report: impl Fn(String),
+) -> Result<String> {
+    if let ContentFile::Text { name, body } = file {
+        let name = filename::sanitize(name);
+        return Ok(saved_message(
+            filename::save_new(dir, &name, body.as_bytes())?,
+            dir,
+            &name,
+        ));
+    }
+    let client = source.client.as_ref().context("客户端未初始化")?;
+    let (response, label) = match file {
+        ContentFile::Main { title, url: None } => {
+            let course = request.course_id.as_deref().context("缺少课程 ID")?;
+            let id = request.target_id.as_deref().context("缺少内容 ID")?;
+            (client.bb_course_content_file(course, id).await?, title)
+        }
+        ContentFile::Main {
+            title,
+            url: Some(url),
+        }
+        | ContentFile::Attachment(Attachment { name: title, url }) => {
+            (client.course_attachment_response(url).await?, title)
+        }
+        ContentFile::Text { .. } => unreachable!(),
+    };
+    check_cancel(cancel)?;
+    let name = filename::response_name(&response, label);
+    let saved = save_response(response, dir, &name, cancel, report).await?;
+    Ok(saved_message(saved, dir, &name))
+}
+
+fn saved_message(saved: Option<PathBuf>, dir: &Path, name: &str) -> String {
+    match saved {
+        Some(path) => format!("已保存 {}", path.display()),
+        None => format!("相同文件已跳过 · {name} · {}", dir.display()),
+    }
+}
+
+async fn save_response(
+    response: cyper::Response,
+    dir: &Path,
+    name: &str,
+    cancel: &AtomicBool,
+    report: impl Fn(String),
+) -> Result<Option<PathBuf>> {
+    let expected = response.content_length();
+    let partial = tempfile::Builder::new()
+        .prefix(".pku-")
+        .suffix(".part")
+        .tempfile_in(dir)?
+        .into_temp_path();
+    let mut file = Cursor::new(compio::fs::File::create(&partial).await?);
+    let mut stream = response.bytes_stream();
+    let mut written = 0_u64;
+    let mut last = 0;
+    while let Some(chunk) = stream.next().await {
+        check_cancel(cancel)?;
+        let chunk = chunk.context("读取课件失败")?;
+        written += chunk.len() as u64;
+        compio::buf::buf_try!(@try file.write_all(chunk).await);
+        if written - last >= 1024 * 1024 {
+            last = written;
+            let size = expected
+                .map(|n| format!(" / {:.1}", n as f64 / 1048576.0))
+                .unwrap_or_default();
+            report(format!(
+                "{name} · {:.1}{size} MiB",
+                written as f64 / 1048576.0
+            ));
+        }
+    }
+    drop(file);
+    anyhow::ensure!(written > 0, "文件响应为空");
+    anyhow::ensure!(expected.is_none_or(|n| n == written), "文件长度不匹配");
+    check_cancel(cancel)?;
+    let (dir, name) = (dir.to_owned(), name.to_owned());
+    compio::runtime::spawn_blocking(move || filename::persist_new(partial, &dir, &name))
+        .await
+        .map_err(|_| anyhow::anyhow!("保存文件中断"))?
+        .context("保存文件失败")
 }

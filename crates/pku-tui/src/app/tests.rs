@@ -832,6 +832,107 @@ async fn thesis_search_input_and_download() {
     }
 }
 
+#[compio::test]
+async fn content_download_targets_the_filtered_row_with_every_file() {
+    use crate::domain::{ContentFile, CourseContentKind};
+    let mut app = App::<MockDataSource>::new();
+    app.load_all(&MockDataSource::new()).await.unwrap();
+    app.set_view(View::CourseContent);
+    app.set_filter("课后练习.docx");
+    assert_eq!(app.visible_contents().len(), 1);
+    let item = app.visible_contents().get(0).unwrap().clone();
+    assert_eq!(item.file_count(), 2);
+    for width in [32, 80, 120] {
+        let screen = render_to_string(&app, width, 26);
+        assert!(screen.contains("d下载内容"), "{screen}");
+        assert!(screen.contains("2个文件"), "{screen}");
+    }
+    app.open_detail();
+    let rect = area(42, 24);
+    let layout = ui::layout::compute(rect, &app);
+    let (_, button) = layout
+        .buttons
+        .iter()
+        .find(|(button, _)| *button == UiButton::DownloadContent)
+        .unwrap();
+    let click_action = ui::handle_mouse(rect, &mut app, click(button.x, button.y));
+    for action in [
+        click_action,
+        app.handle_key(press(KeyCode::Char('d'))),
+        app.handle_key(press(KeyCode::Char(' '))),
+    ] {
+        let AppAction::RunTask(request) = action else {
+            panic!("expected a download")
+        };
+        assert_eq!(request.course_id.as_ref(), Some(&item.course_id));
+        assert_eq!(request.target_id.as_ref(), Some(&item.id));
+        assert_eq!(
+            request.kind,
+            TaskKind::DownloadContent(item.download_files())
+        );
+    }
+    let mut file = item.clone();
+    file.kind = CourseContentKind::File;
+    assert!(matches!(
+        file.download_files().as_slice(),
+        [
+            ContentFile::Main { url: None, .. },
+            ContentFile::Attachment(_),
+            ContentFile::Attachment(_)
+        ]
+    ));
+    let mut task = sample_task("task-9", TaskStatus::Running);
+    task.request.kind = TaskKind::DownloadContent(item.download_files());
+    task.request.course_id = Some(item.course_id.clone());
+    task.request.target_id = Some(item.id.clone());
+    app.upsert_task(task.clone());
+    assert_eq!(
+        app.task_request("task-9").unwrap().kind,
+        TaskKind::DownloadContent(vec![])
+    );
+    assert_eq!(app.content_task(&item).unwrap().status, TaskStatus::Running);
+    file.course_id.push_str("-other");
+    assert!(app.content_task(&file).is_none());
+    task.progress.status = TaskStatus::Done;
+    app.push_task_event(TaskEvent::Finished(task.progress));
+    assert!(render_to_string(&app, 120, 26).contains("已下载"));
+}
+
+#[compio::test]
+async fn text_links_folders_and_replays_keep_distinct_content_actions() {
+    use crate::domain::{ContentFile, CourseContentKind};
+    let mut app = App::<MockDataSource>::new();
+    app.load_all(&MockDataSource::new()).await.unwrap();
+    app.set_view(View::CourseContent);
+    app.set_filter("第一周回放");
+    assert_eq!(app.primary_button(), Some(UiButton::DownloadReplay));
+    app.set_filter("课前阅读");
+    assert_eq!(app.primary_button(), Some(UiButton::SaveContentText));
+    let mut item = app.visible_contents().get(0).unwrap().clone();
+    item.kind = CourseContentKind::Link;
+    item.url = Some("https://example.org/course".into());
+    app.set_contents_for(Some(item.course_id.clone()), vec![item.clone()]);
+    let AppAction::RunTask(request) = app.handle_key(press(KeyCode::Char('d'))) else {
+        panic!("expected text")
+    };
+    let TaskKind::DownloadContent(files) = request.kind else {
+        panic!("expected download")
+    };
+    assert_eq!(
+        files,
+        [ContentFile::Text {
+            name: "课前阅读.txt".into(),
+            body: format!("{}\n\nhttps://example.org/course", item.summary.unwrap()),
+        }]
+    );
+    item.kind = CourseContentKind::Folder;
+    item.url = None;
+    item.summary = Some(" \n".into());
+    app.set_contents_for(Some(item.course_id.clone()), vec![item]);
+    assert_eq!(app.primary_button(), None);
+    assert_eq!(app.handle_key(press(KeyCode::Char('d'))), AppAction::None);
+}
+
 #[test]
 fn assignment_submission_download_button() {
     let mut app = App::<MockDataSource>::new();

@@ -300,6 +300,30 @@ impl DataSource for MockDataSource {
                 attachments: vec![],
                 url: Some("https://course.pku.edu.cn/demo/replay".into()),
             },
+            CourseContentItem {
+                id: format!("{course_id}:content-3"),
+                course_id: course_id.to_owned(),
+                title: "第一讲 · 课件与练习".into(),
+                kind: CourseContentKind::Document,
+                summary: Some("请在下次课前完成讲义末尾的练习。".into()),
+                attachments: ["第一讲讲义.pdf", "课后练习.docx"]
+                    .into_iter()
+                    .map(|name| Attachment {
+                        name: name.into(),
+                        url: format!("https://course.pku.edu.cn/demo/{name}"),
+                    })
+                    .collect(),
+                url: None,
+            },
+            CourseContentItem {
+                id: format!("{course_id}:content-4"),
+                course_id: course_id.to_owned(),
+                title: "课前阅读".into(),
+                kind: CourseContentKind::Document,
+                summary: Some("阅读教材第一章，准备一个想在课堂讨论的问题。".into()),
+                attachments: vec![],
+                url: None,
+            },
         ])
     }
 
@@ -489,7 +513,11 @@ impl DataSource for MockDataSource {
         }
 
         current.status = TaskStatus::Done;
-        current.message = Some("完成".into());
+        current.message = Some(if let TaskKind::DownloadContent(files) = &request.kind {
+            format!("演示完成 · {} 个文件，未写入磁盘", files.len())
+        } else {
+            "完成".into()
+        });
         let _ = progress.unbounded_send(TaskEvent::Finished(current.clone()));
         Ok(current)
     }

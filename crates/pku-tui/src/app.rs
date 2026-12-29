@@ -737,6 +737,9 @@ impl<D: DataSource> App<D> {
         // Task history needs the target and title, never the password, token,
         // signed download URL or other request arguments.
         record.request.params.clear();
+        if let crate::domain::TaskKind::DownloadContent(files) = &mut record.request.kind {
+            files.clear();
+        }
         self.task_requests
             .insert(record.request.id.clone(), record.request);
         self.task_logs

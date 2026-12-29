@@ -25,8 +25,9 @@ enum CourseContentCommands {
     /// 下载指定课程内容
     ///
     /// 使用 `list` 输出每行末尾的 `course_id:content_id` 定位条目（仅在该课程内查找）。
-    /// 「文件」类型经教学网解析直链并以真实文件名保存；其余类型下载该条目下的全部附件。
-    /// 可用 `--output-desc` 将描述另存为文本；未指定 `-o` 时保存到当前目录。
+    /// 下载该条目下的主文件和全部附件。
+    /// 没有文件时自动保存正文或网页链接。可用 `--output-desc` 指定正文文件名。
+    /// 未指定 `-o` 时保存到当前目录。
     #[command(visible_alias("down"))]
     Download(DownloadOptions),
 }
@@ -193,7 +194,7 @@ pub struct DownloadOptions {
     /// 文件下载目录 (支持相对路径)
     #[arg(short = 'o', long)]
     outdir: Option<std::path::PathBuf>,
-    /// 将课程内容描述写入文本文件，不指定则不写入
+    /// 另存正文的文件名。条目只有正文或网页链接时默认使用「标题.txt」
     #[arg(long)]
     output_desc: Option<String>,
     /// 将课程查询范围扩大到所有学期
@@ -229,29 +230,44 @@ pub async fn download(
         anyhow::bail!("course content with id {} not found", opts.ccid);
     };
 
-    log::debug!("{:?}", ct);
-
     let outdir = opts.outdir.unwrap_or_else(|| std::path::PathBuf::from("."));
     fs::create_dir_all(&outdir).await?;
 
     println!("Content kind: {:?}", ct.kind());
 
-    if let Some(output_desc) = &opts.output_desc {
-        let dest = outdir.join(output_desc);
-        println!("Writing description to {}", dest.display());
-        buf_try!(@try fs::write(dest, ct.descriptions().join("\n")).await);
+    let has_files = matches!(ct.kind(), CourseContentKind::File) || !ct.attachments().is_empty();
+    if opts.output_desc.is_some() || !has_files {
+        let link = ct
+            .url()
+            .filter(|_| matches!(ct.kind(), CourseContentKind::WebLink));
+        let body = crate::domain::content_text(&ct.descriptions().join("\n"), link);
+        if let Some(output_desc) = &opts.output_desc {
+            let dest = outdir.join(output_desc);
+            println!("Writing description to {}", dest.display());
+            buf_try!(@try fs::write(dest, body).await);
+        } else {
+            anyhow::ensure!(!body.is_empty(), "这条内容没有可保存的文件或正文");
+            let name = crate::campus::filename::sanitize(&format!("{}.txt", ct.title()));
+            match crate::campus::filename::save_new(&outdir, &name, body.as_bytes())? {
+                Some(path) => println!("已保存 {}", path.display()),
+                None => println!("相同文件已跳过 · {name}"),
+            }
+        }
     }
 
     if matches!(ct.kind(), CourseContentKind::File) {
-        let uri = c
-            .client()
-            .bb_course_content_file_uri(ct.ccid().course_id(), ct.ccid().content_id())
-            .await?;
-        let filename = crate::campus::filename::from_url(&uri);
+        let response = match ct.url() {
+            Some(uri) => c.client().course_attachment_response(uri).await?,
+            None => {
+                c.client()
+                    .bb_course_content_file(ct.ccid().course_id(), ct.ccid().content_id())
+                    .await?
+            }
+        };
+        let filename = crate::campus::filename::response_name(&response, ct.title());
         let dest = outdir.join(&filename);
         println!("Downloading file {filename} to {}", dest.display());
-        c.client()
-            .course_attachment_download(&uri, &dest, false)
+        crate::campus::api::Client::save_attachment(response, &dest)
             .await
             .with_context(|| format!("download attachment '{filename}'"))?;
     }
@@ -269,11 +285,15 @@ pub async fn download(
         pb.tick();
 
         for (i, (name, uri)) in atts.iter().enumerate() {
-            let dest = outdir.join(crate::campus::filename::sanitize(name));
+            let response = c
+                .client()
+                .course_attachment_response(uri)
+                .await
+                .with_context(|| format!("download attachment '{name}'"))?;
+            let dest = outdir.join(crate::campus::filename::response_name(&response, name));
             pb.set_message(format!("[{}/{tot}] downloading '{name}'...", i + 1));
             log::info!("downloading attachment {name} to {}", dest.display());
-            c.client()
-                .course_attachment_download(uri, &dest, true)
+            crate::campus::api::Client::save_attachment(response, &dest)
                 .await
                 .with_context(|| format!("download attachment '{name}'"))?;
             pb.inc(1);

@@ -144,6 +144,7 @@ impl TaskStatus {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TaskKind {
     DownloadReplay,
+    DownloadContent(Vec<ContentFile>),
     DownloadAttachment,
     DownloadSubmission,
     SubmitAssignment,
@@ -205,6 +206,7 @@ pub struct TaskRecord {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CourseContentKind {
     File,
+    Folder,
     Document,
     Video,
     Assignment,
@@ -221,6 +223,65 @@ pub struct CourseContentItem {
     pub summary: Option<String>,
     pub attachments: Vec<Attachment>,
     pub url: Option<String>,
+}
+
+/// Snapshot the selected row before a course switch or refresh can replace it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ContentFile {
+    Main { title: String, url: Option<String> },
+    Attachment(Attachment),
+    Text { name: String, body: String },
+}
+
+pub(crate) fn content_text(summary: &str, link: Option<&str>) -> String {
+    [Some(summary), link]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+impl CourseContentItem {
+    pub fn file_count(&self) -> usize {
+        usize::from(self.kind == CourseContentKind::File) + self.attachments.len()
+    }
+
+    pub fn has_text(&self) -> bool {
+        self.summary
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || (self.kind == CourseContentKind::Link && self.url.is_some())
+    }
+
+    pub fn download_files(&self) -> Vec<ContentFile> {
+        let mut files = Vec::with_capacity(self.file_count());
+        if self.kind == CourseContentKind::File {
+            files.push(ContentFile::Main {
+                title: self.title.clone(),
+                url: self.url.clone(),
+            });
+        }
+        files.extend(
+            self.attachments
+                .iter()
+                .cloned()
+                .map(ContentFile::Attachment),
+        );
+        if files.is_empty() && self.has_text() {
+            let link = self
+                .url
+                .as_deref()
+                .filter(|_| self.kind == CourseContentKind::Link);
+            let body = content_text(self.summary.as_deref().unwrap_or_default(), link);
+            files.push(ContentFile::Text {
+                name: format!("{}.txt", self.title),
+                body,
+            });
+        }
+        files
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

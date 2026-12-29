@@ -148,10 +148,15 @@ impl<D: DataSource> App<D> {
     pub(crate) fn visible_contents(&self) -> Rows<'_, CourseContentItem> {
         self.filtered(View::CourseContent, &self.contents, |item| {
             format!(
-                "{} {} {:?}",
+                "{} {} {:?} {}",
                 item.title,
                 item.summary.as_deref().unwrap_or_default(),
-                item.kind
+                item.kind,
+                item.attachments
+                    .iter()
+                    .map(|file| file.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
             )
         })
     }

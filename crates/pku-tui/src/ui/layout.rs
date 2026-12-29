@@ -464,13 +464,13 @@ fn detail_buttons<D: DataSource>(app: &App<D>) -> Vec<UiButton> {
             }
         }
         View::CourseContent => {
-            if !buttons.contains(&UiButton::DownloadAttachment)
+            if buttons.contains(&UiButton::DownloadReplay)
                 && app
                     .visible_contents()
                     .get(app.selected_index())
                     .is_some_and(|item| !item.attachments.is_empty())
             {
-                buttons.push(UiButton::DownloadAttachment);
+                buttons.push(UiButton::DownloadContent);
             }
         }
         View::Tasks if app.current_task().is_some_and(|task| task.status.active()) => {

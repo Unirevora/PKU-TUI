@@ -147,18 +147,25 @@ fn key_line<D: DataSource>(
             app.current_task()
                 .filter(|task| task.status.active())
                 .map(|_| ("x", "停止"))
+        } else if app.view() == View::CourseContent {
+            app.primary_button().map(|button| ("d", button.label()))
         } else {
             app.primary_button().map(|button| ("Space", button.label()))
         }
     } else {
         None
     };
+    let before_action = if app.view() == View::CourseContent {
+        0
+    } else {
+        2
+    };
     for (key, label) in pairs
         .iter()
-        .take(2)
+        .take(before_action)
         .copied()
         .chain(primary)
-        .chain(pairs.iter().skip(2).copied())
+        .chain(pairs.iter().skip(before_action).copied())
     {
         let used = layout::text_width(key) + layout::text_width(label) + 3;
         if used > remaining {

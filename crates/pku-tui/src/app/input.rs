@@ -183,6 +183,12 @@ impl<D: DataSource> App<D> {
                     View::Announcements | View::Assignments => UiButton::DownloadAttachment,
                     View::CourseContent | View::Downloads => match self.primary_button() {
                         Some(button) => button,
+                        None if self.view == View::CourseContent
+                            && !self.visible_contents().is_empty() =>
+                        {
+                            self.push_status("这条内容没有可保存的文件或正文");
+                            return AppAction::None;
+                        }
                         None => return AppAction::None,
                     },
                     _ => return AppAction::None,

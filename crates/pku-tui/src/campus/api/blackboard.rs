@@ -57,28 +57,30 @@ impl Client {
         })
     }
 
-    pub async fn course_attachment_download<P: AsRef<std::path::Path>>(
+    pub(crate) async fn course_attachment_response(
         &self,
         uri: &str,
-        dest: P,
-        redir: bool,
-    ) -> anyhow::Result<Option<std::path::PathBuf>> {
+    ) -> anyhow::Result<cyper::Response> {
         log::debug!(
             "downloading attachment from {}",
             crate::campus::http::log_url(uri)
         );
-        let uri = if redir {
-            let res = self.get_by_uri(uri).await?;
-            let loc = low_level::extract_redirect_url(&res)?;
-            log::debug!("redirected to {}", crate::campus::http::log_url(loc));
-            loc.to_owned()
-        } else {
-            uri.to_owned()
-        };
+        self.follow_course_file(self.get_by_uri(uri).await?).await
+    }
 
-        let res = self.get_by_uri(&uri).await?;
-        anyhow::ensure!(res.status().is_success(), "status not success");
+    pub async fn course_attachment_download<P: AsRef<std::path::Path>>(
+        &self,
+        uri: &str,
+        dest: P,
+    ) -> anyhow::Result<Option<std::path::PathBuf>> {
+        let res = self.course_attachment_response(uri).await?;
+        Self::save_attachment(res, dest).await
+    }
 
+    pub(crate) async fn save_attachment(
+        res: cyper::Response,
+        dest: impl AsRef<std::path::Path>,
+    ) -> anyhow::Result<Option<std::path::PathBuf>> {
         let rbody = res.bytes().await?;
         let dest = dest.as_ref().to_path_buf();
         let name = dest
@@ -940,6 +942,7 @@ impl Course {
                 id: id.clone(),
                 title: title.clone(),
                 kind: CourseContentKind::Announcement,
+                url: None,
                 has_link: false,
                 descriptions: if !content.is_empty() {
                     content
@@ -1153,6 +1156,10 @@ impl CourseContent {
         &self.data.kind
     }
 
+    pub fn url(&self) -> Option<&str> {
+        self.data.url.as_deref()
+    }
+
     pub fn attachments(&self) -> &[(String, String)] {
         &self.data.attachments
     }
@@ -1212,6 +1219,8 @@ pub struct CourseContentData {
     id: String,
     title: String,
     kind: CourseContentKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
     has_link: bool,
     descriptions: Vec<String>,
     attachments: Vec<(String, String)>,
@@ -1422,16 +1431,105 @@ fn announcement_dedup_key(title: &str, content: &str, time: &str) -> String {
     }
 }
 
+fn content_url(href: &str) -> Option<url::Url> {
+    let href = href.trim();
+    if href.is_empty() || href.starts_with('#') {
+        return None;
+    }
+    let mut url = url::Url::parse(low_level::blackboard::LIST_CONTENT)
+        .ok()?
+        .join(href)
+        .ok()?;
+    if url.scheme() == "http" && url.domain() == Some("course.pku.edu.cn") && url.port().is_none() {
+        url.set_scheme("https").ok()?;
+    }
+    (matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none())
+    .then_some(url)
+}
+
+fn course_site(url: &url::Url) -> bool {
+    url.scheme() == "https" && url.domain() == Some("course.pku.edu.cn") && url.port().is_none()
+}
+
+fn course_file_link(url: &url::Url) -> bool {
+    course_site(url) && url.path().starts_with("/bbcswebdav/")
+}
+
+fn content_attachments(
+    details: scraper::ElementRef<'_>,
+    primary: Option<&url::Url>,
+    kind: &CourseContentKind,
+    title: &str,
+) -> Vec<(String, String)> {
+    let mut seen = HashSet::new();
+    let mut attachments = Vec::new();
+    if let Some(url) = primary.filter(|url| course_file_link(url)) {
+        let mut url = url.clone();
+        url.set_fragment(None);
+        seen.insert(url.clone());
+        if !matches!(kind, CourseContentKind::File) {
+            attachments.push((title.to_owned(), url.into()));
+        }
+    }
+    // Prefer the filename from the attachment list over a caption such as “点击下载”.
+    let explicit = Selector::parse("ul.attachments a[href], audio + ul a[href]").unwrap();
+    let embedded = Selector::parse(
+        "a[href], audio[src], audio source[src], video[src], video source[src], img[src]",
+    )
+    .unwrap();
+    for (selector, listed) in [(&explicit, true), (&embedded, false)] {
+        for element in details.select(selector) {
+            if element
+                .ancestors()
+                .take_while(|node| node.id() != details.id())
+                .filter_map(scraper::ElementRef::wrap)
+                .any(|el| el.attr("id") == Some("content_listContainer"))
+            {
+                continue;
+            }
+            if element.value().name() == "img" && !matches!(kind, CourseContentKind::Image) {
+                continue;
+            }
+            let href = element
+                .attr("href")
+                .or_else(|| element.attr("src"))
+                .unwrap_or("")
+                .trim();
+            let Some(mut url) = content_url(href) else {
+                continue;
+            };
+            if !course_site(&url) || (!listed && !course_file_link(&url)) {
+                continue;
+            }
+            url.set_fragment(None);
+            if !seen.insert(url.clone()) {
+                continue;
+            }
+            let text = element.text().collect::<String>();
+            let name = if text.trim().is_empty() || text.trim() == href {
+                crate::campus::filename::from_url(url.as_str())
+            } else {
+                text.trim().to_owned()
+            };
+            attachments.push((name, url[url::Position::BeforePath..].to_owned()));
+        }
+    }
+    attachments
+}
+
 impl CourseContentData {
     fn from_element(el: scraper::ElementRef<'_>) -> anyhow::Result<Self> {
         anyhow::ensure!(el.value().name() == "li", "not a li element");
-        let (img, title_div, detail_div) = el
-            .child_elements()
-            .take(3)
-            .collect_tuple()
-            .context("failed to collect 3 child elements")?;
+        let mut children = el.child_elements();
+        let (img, title_div) = children
+            .next_tuple()
+            .context("missing content icon or title")?;
+        // Some standalone files have no details element at all.
+        let detail_div = children.next().unwrap_or(el);
 
-        let kind = match img.attr("alt") {
+        let kind = match img.attr("alt").map(str::trim) {
             Some("作业" | "Assignment") => CourseContentKind::Assignment,
             Some("音频" | "Audio") => CourseContentKind::Audio,
             Some("内容文件夹" | "Content Folder") => CourseContentKind::Folder,
@@ -1459,24 +1557,27 @@ impl CourseContentData {
             .filter_map(|a| a.attr("href"))
             .any(|href| href.contains("/webapps/blackboard/content/listContent"));
 
+        let link = title_div
+            .select(&Selector::parse("a[href]").unwrap())
+            .find_map(|a| content_url(a.attr("href")?));
         let descriptions = detail_div
-            .select(&Selector::parse("div.vtbegenerated > *").unwrap())
+            .select(&Selector::parse("div.vtbegenerated").unwrap())
             .map(|p| collect_text(p).trim().to_owned())
+            .filter(|text| !text.is_empty())
             .collect::<Vec<_>>();
-
-        let attachments = detail_div
-            .select(&Selector::parse("ul.attachments > li > a, audio + ul > li > a").unwrap())
-            .filter_map(|a| {
-                let href = a.attr("href")?.trim();
-                let text = a.text().collect::<String>();
-                (!href.is_empty()).then(|| (text.trim().to_owned(), href.to_owned()))
+        let attachments = content_attachments(detail_div, link.as_ref(), &kind, &title);
+        let url = link
+            .filter(|url| {
+                matches!(kind, CourseContentKind::WebLink)
+                    || (matches!(kind, CourseContentKind::File) && course_file_link(url))
             })
-            .collect();
+            .map(Into::into);
 
         Ok(CourseContentData {
             id,
             title,
             kind,
+            url,
             has_link,
             descriptions,
             attachments,
@@ -1818,7 +1919,7 @@ impl CourseAssignment {
         dest: &std::path::Path,
     ) -> anyhow::Result<()> {
         self.client
-            .course_attachment_download(uri, dest, true)
+            .course_attachment_download(uri, dest)
             .await
             .map(|_| ())
     }
@@ -2117,6 +2218,57 @@ mod tests {
             items[0].attachments,
             [("report.pdf".to_owned(), "/docs/report.pdf".to_owned())]
         );
+    }
+
+    #[test]
+    fn standalone_file_needs_no_details_or_attachment_list() {
+        let html = r#"<ul id="content_listContainer"><li><img alt="文件"><div class="item" id="_2_1">
+        <h3><a href="http://course.pku.edu.cn/bbcswebdav/pid-5/xid-2">课件</a></h3></div></li></ul>"#;
+        let items = parse_content_list(&scraper::Html::parse_document(html));
+        assert_eq!(
+            items[0].url.as_deref(),
+            Some("https://course.pku.edu.cn/bbcswebdav/pid-5/xid-2")
+        );
+        assert!(items[0].attachments.is_empty());
+    }
+
+    #[test]
+    fn content_links_deduplicate_the_main_file_and_preserve_each_attachment() {
+        let details = r#"
+            <ul class="attachments"><li><span><a href="/bbcswebdav/handout">讲义.pdf</a></span>
+            <a href="javascript:void(0)">无效</a><a href="//other.example/book">站外链接</a></li></ul>
+            <div class="vtbegenerated">请阅读
+                <a href="/bbcswebdav/main">主文件</a>
+                <a href="https://course.pku.edu.cn/bbcswebdav/handout#page=2">阅读讲义</a>
+                <a href="/bbcswebdav/exercises?v=1&amp;k=2">练习.zip</a>
+                <a href="https://example.org/bbcswebdav/external">参考网站</a>
+                <ul id="content_listContainer"><li><a href="/bbcswebdav/pasted">粘贴的其他课程</a></li></ul>
+            </div>"#;
+        let html = format!(
+            r#"<ul id="content_listContainer">{}{}</ul>"#,
+            content_li("File", "_1_1", "/bbcswebdav/main", details),
+            content_li(
+                "Web 链接",
+                "_2_1",
+                "https://example.org/page",
+                r#"<div class="vtbegenerated">正文</div>"#
+            )
+        );
+        let items = parse_content_list(&scraper::Html::parse_document(&html));
+        assert_eq!(
+            items[0].url.as_deref(),
+            Some("https://course.pku.edu.cn/bbcswebdav/main")
+        );
+        assert_eq!(
+            items[0].attachments,
+            [
+                ("讲义.pdf".into(), "/bbcswebdav/handout".into()),
+                ("练习.zip".into(), "/bbcswebdav/exercises?v=1&k=2".into()),
+            ]
+        );
+        assert_eq!(items[1].url.as_deref(), Some("https://example.org/page"));
+        assert_eq!(items[1].descriptions, ["正文"]);
+        assert!(items[1].attachments.is_empty());
     }
 
     #[test]

@@ -62,11 +62,6 @@ impl<D: DataSource> App<D> {
                 .get(self.selected_index())
                 .and_then(|item| item.attachments.first())
                 .cloned(),
-            View::CourseContent => self
-                .visible_contents()
-                .get(self.selected_index())
-                .and_then(|item| item.attachments.first())
-                .cloned(),
             View::Thesis => self.thesis.attachments.first().cloned(),
             _ => None,
         }
@@ -120,19 +115,40 @@ impl<D: DataSource> App<D> {
         ))
     }
 
-    pub(super) fn download_attachment_request(&mut self) -> Option<TaskRequest> {
-        if self.view == View::CourseContent
-            && let Some(content) = self.visible_contents().get(self.selected_index())
-            && content.kind == CourseContentKind::File
-        {
-            return Some(self.make_request(
-                TaskKind::DownloadAttachment,
-                format!("下载文件：{}", content.title),
-                Some(content.course_id.clone()),
-                Some(content.id.clone()),
-                Vec::new(),
-            ));
+    pub(super) fn download_content_request(&mut self) -> Option<TaskRequest> {
+        let content = self.visible_contents().get(self.selected_index())?;
+        let files = content.download_files();
+        if files.is_empty() {
+            return None;
         }
+        let action = if content.file_count() == 0 {
+            "保存正文"
+        } else {
+            "下载内容"
+        };
+        Some(self.make_request(
+            TaskKind::DownloadContent(files),
+            format!("{action}：{}", content.title),
+            Some(content.course_id.clone()),
+            Some(content.id.clone()),
+            Vec::new(),
+        ))
+    }
+
+    pub(crate) fn content_task(
+        &self,
+        item: &crate::domain::CourseContentItem,
+    ) -> Option<&TaskProgress> {
+        self.tasks.iter().rev().find(|task| {
+            self.task_request(&task.id).is_some_and(|request| {
+                matches!(request.kind, TaskKind::DownloadContent(_))
+                    && request.course_id.as_ref() == Some(&item.course_id)
+                    && request.target_id.as_ref() == Some(&item.id)
+            })
+        })
+    }
+
+    pub(super) fn download_attachment_request(&mut self) -> Option<TaskRequest> {
         let attachment = self.selected_attachment()?;
         let course_id = match self.view {
             View::Announcements => Some(
@@ -143,12 +159,6 @@ impl<D: DataSource> App<D> {
             ),
             View::Assignments => Some(
                 self.visible_assignments()
-                    .get(self.selected_index())?
-                    .course_id
-                    .clone(),
-            ),
-            View::CourseContent => Some(
-                self.visible_contents()
                     .get(self.selected_index())?
                     .course_id
                     .clone(),
