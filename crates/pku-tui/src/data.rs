@@ -138,7 +138,18 @@ impl MockDataSource {
                 time: Some("2026-12-15 09:00".into()),
                 body: vec![
                     "第一次上机前，请确认编译器可以运行示例程序。".into(),
-                    "提交时请附上源代码和一份简短的实验报告。".into(),
+                    "本次实验在理教机房进行，也可以使用自己的电脑。机房已装好所需工具，自带电脑的同学请提前按下面的步骤检查环境。".into(),
+                    String::new(),
+                    "一、准备环境".into(),
+                    "从「内容」页下载实验模板，解压到一个新目录。打开终端，进入该目录后运行示例，检查输出是否与讲义一致。".into(),
+                    String::new(),
+                    "二、记录测试结果".into(),
+                    "分别用空表、只有一个元素的表和包含重复值的表测试插入与删除。报告里挑一个你觉得最容易出错的例子，写明预期结果和实际结果。".into(),
+                    String::new(),
+                    "三、提交前检查".into(),
+                    "把源代码、实验报告和必要的测试数据放在同一个文件夹中。请先在另一处解压并试运行一次，确认文件齐全，再到「作业」页上传压缩包。".into(),
+                    String::new(),
+                    "如有问题，请在答疑时带上出错的输入、完整报错和你已经尝试过的解决办法。".into(),
                 ],
                 attachments: vec![],
             },
@@ -164,14 +175,26 @@ impl MockDataSource {
                 id: "asg-1".into(),
                 course_id: "course-1".into(),
                 title: "线性表实验".into(),
-                deadline: Some("2026-12-27 23:59".into()),
+                deadline: Some(
+                    crate::domain::beijing_now()
+                        .format("%Y-%m-%d 23:59")
+                        .to_string(),
+                ),
                 submitted: false,
                 grade: None,
-                body: vec!["实现顺序表与链表，提交源码与报告。".into()],
-                attachments: vec![Attachment {
-                    name: "lab1.pdf".into(),
-                    url: "https://course.pku.edu.cn/demo/lab1.pdf".into(),
-                }],
+                body: vec![
+                    "实现顺序表与链表，提交源码与报告。".into(),
+                    String::new(),
+                    "1. 比较两种存储结构在表头插入和删除时的耗时。".into(),
+                    "2. 记录测试规模，结合实验数据解释差异。".into(),
+                ],
+                attachments: ["lab1.pdf", "实验报告模板.docx"]
+                    .into_iter()
+                    .map(|name| Attachment {
+                        name: name.into(),
+                        url: format!("https://course.pku.edu.cn/demo/{name}"),
+                    })
+                    .collect(),
             },
             Assignment {
                 id: "asg-2".into(),
@@ -465,8 +488,15 @@ impl DataSource for MockDataSource {
         progress: UnboundedSender<TaskEvent>,
         cancel: Arc<AtomicBool>,
     ) -> Result<TaskProgress> {
-        let total = 3;
+        let demo_replay = matches!(request.kind, TaskKind::DownloadReplay);
+        let total = if demo_replay { 30 } else { 3 };
         let mut current = TaskProgress {
+            transfer: demo_replay.then_some(crate::domain::TransferSample {
+                unit: crate::domain::TransferUnit::Bytes,
+                part: 0,
+                done: 0,
+                total: Some(total * 1048576),
+            }),
             id: request.id.clone(),
             status: TaskStatus::Running,
             completed: 0,
@@ -502,6 +532,11 @@ impl DataSource for MockDataSource {
         }
 
         for step in 1..=total {
+            if let Some(sample) = &mut current.transfer {
+                compio::time::sleep(std::time::Duration::from_millis(100)).await;
+                sample.done = step * 1048576;
+                current.message = Some(format!("模拟下载 · {step} / {total} MiB"));
+            }
             if cancel.load(Ordering::Relaxed) {
                 current.status = TaskStatus::Cancelled;
                 current.message = Some("已取消".into());
@@ -513,8 +548,12 @@ impl DataSource for MockDataSource {
         }
 
         current.status = TaskStatus::Done;
+        current.transfer = None;
         current.message = Some(if let TaskKind::DownloadContent(files) = &request.kind {
             format!("演示完成 · {} 个文件，未写入磁盘", files.len())
+        } else if request.kind == TaskKind::DownloadAttachment {
+            let name = param("name");
+            format!("演示完成 · {name}，未写入磁盘")
         } else {
             "完成".into()
         });

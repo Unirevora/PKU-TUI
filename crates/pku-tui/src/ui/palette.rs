@@ -8,7 +8,7 @@ use ratatui::{
 
 use super::layout::{block_inner, centered_rect, contains, fit, input_tail, text_width};
 use crate::app::{
-    App, AppAction,
+    App, AppAction, View,
     palette::{Action, Palette},
 };
 use crate::data::DataSource;
@@ -18,7 +18,79 @@ struct Layout {
     input: Rect,
     rows: Rect,
     footer: Rect,
-    first: usize,
+    lines: Vec<ResultLine>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ResultLine {
+    Group(&'static str),
+    Entry(usize),
+}
+
+fn group(action: Action) -> &'static str {
+    match action {
+        Action::View(_) => "页面跳转",
+        Action::Command => "原生命令",
+        _ => "常用操作",
+    }
+}
+
+fn shortcut(action: Action) -> &'static str {
+    match action {
+        Action::View(view) => match view {
+            View::Announcements => "1",
+            View::Assignments => "2",
+            View::CourseContent => "3",
+            View::Downloads => "4",
+            View::CourseTable => "5",
+            View::Enrollment => "6",
+            View::TaGrading => "7",
+            View::Thesis => "8",
+            View::Tasks => "F3",
+            View::Settings => "0",
+            View::Help => "?",
+            View::Courses => "",
+        },
+        Action::Theme => "t",
+        Action::Refresh => "r",
+        Action::Command => "Tab",
+    }
+}
+
+// Each section label uses one visual row but never consumes a selection index.
+fn window(state: &Palette, height: usize) -> Vec<ResultLine> {
+    if height == 0 || state.entries.is_empty() || state.confirm || state.help.is_some() {
+        return vec![];
+    }
+    let headers = height >= 3;
+    let mut first = state.index;
+    let mut used = 1 + usize::from(headers);
+    while first > 0 {
+        let change = group(state.entries[first].action) != group(state.entries[first - 1].action);
+        let size = 1 + usize::from(headers && change);
+        if used + size > height {
+            break;
+        }
+        used += size;
+        first -= 1;
+    }
+    let mut lines = Vec::new();
+    let mut previous = "";
+    for (i, entry) in state.entries.iter().enumerate().skip(first) {
+        let name = group(entry.action);
+        if headers && name != previous {
+            if lines.len() + 2 > height {
+                break;
+            }
+            lines.push(ResultLine::Group(name));
+            previous = name;
+        }
+        if lines.len() == height {
+            break;
+        }
+        lines.push(ResultLine::Entry(i));
+    }
+    lines
 }
 
 fn layout(area: Rect, state: &Palette) -> Layout {
@@ -27,9 +99,15 @@ fn layout(area: Rect, state: &Palette) -> Layout {
     } else if state.help.is_some() {
         23
     } else {
-        15
+        let groups = state
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(i, e)| *i == 0 || group(e.action) != group(state.entries[*i - 1].action))
+            .count();
+        (state.entries.len() + groups + 5).clamp(9, 25) as u16
     };
-    let outer = centered_rect(76, height, area);
+    let outer = centered_rect(82, height, area);
     let mut inner = block_inner(outer);
     if inner.width > 18 {
         inner.x += 1;
@@ -44,19 +122,21 @@ fn layout(area: Rect, state: &Palette) -> Layout {
         height: u16::from(inner.height >= 2),
         ..inner
     };
-    let gap = u16::from(inner.height >= 6);
+    let gap = u16::from(
+        inner.height >= 8 && (state.help.is_some() || state.confirm || state.entries.is_empty()),
+    );
     let rows = Rect {
         y: input.bottom() + gap,
         height: inner.height.saturating_sub(2 + gap * 2),
         ..inner
     };
-    let first = (state.index + 1).saturating_sub(rows.height as usize);
+    let lines = window(state, rows.height as usize);
     Layout {
         outer,
         input,
         rows,
         footer,
-        first,
+        lines,
     }
 }
 
@@ -70,7 +150,7 @@ pub fn render<D: DataSource>(frame: &mut Frame, app: &App<D>) {
         input,
         rows,
         footer,
-        first,
+        lines,
     } = layout(frame.area(), state);
     let title = if state.confirm {
         " 确认执行 "
@@ -97,7 +177,11 @@ pub fn render<D: DataSource>(frame: &mut Frame, app: &App<D>) {
     if state.line.is_empty() {
         line.push(Span::styled("▌", theme.accent_style()));
         line.push(Span::styled(
-            " 查找页面或输入命令，如 a ls -a",
+            if cfg!(feature = "real") {
+                " 查找页面或输入命令，如 a ls -a"
+            } else {
+                " 查找页面或常用操作"
+            },
             theme.muted_style(),
         ));
     } else if state.sensitive() {
@@ -160,62 +244,105 @@ pub fn render<D: DataSource>(frame: &mut Frame, app: &App<D>) {
             rows,
         );
     } else {
-        super::scrollbar::render(
-            frame,
-            outer,
-            state.entries.len(),
-            rows.height as usize,
-            first,
-            &theme,
-        );
-        for (i, item) in state
-            .entries
+        let count = lines
             .iter()
-            .skip(first)
-            .take(rows.height as usize)
-            .enumerate()
-        {
-            let selected = i + first == state.index;
-            let style = if selected {
-                theme.selected_style()
-            } else {
-                theme.panel_style()
-            };
-            let tag = match item.action {
-                Action::View(_) => "页面",
-                Action::Command => "命令",
-                _ => "操作",
-            };
+            .filter(|l| matches!(l, ResultLine::Entry(_)))
+            .count();
+        let first = lines
+            .iter()
+            .find_map(|l| {
+                if let ResultLine::Entry(i) = l {
+                    Some(*i)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        super::scrollbar::render(frame, outer, state.entries.len(), count, first, &theme);
+        for (y, result) in lines.iter().enumerate() {
             let row = Rect {
-                y: rows.y + i as u16,
+                y: rows.y + y as u16,
                 height: 1,
                 ..rows
             };
-            let tag_width = if rows.width >= 30 { 7 } else { 0 };
-            let space = rows.width.saturating_sub(tag_width + 3);
-            let title = fit(&item.text, space);
-            let padding = space.saturating_sub(text_width(&title));
-            let desc = fit(&item.hint, padding.saturating_sub(2));
-            let mut spans = vec![Span::styled(
-                if selected { " › " } else { "   " },
-                theme.accent_style(),
-            )];
-            if tag_width > 0 {
-                spans.push(Span::styled(
-                    format!("{tag}   "),
-                    if matches!(item.action, Action::Command) {
-                        theme.accent_soft_style()
+            match *result {
+                ResultLine::Group(label) => {
+                    let rest = rows.width.saturating_sub(text_width(label) + 3);
+                    frame.render_widget(
+                        Line::from(vec![
+                            Span::styled(format!(" {label}  "), theme.accent_style()),
+                            Span::styled("─".repeat(rest as usize), theme.border_style()),
+                        ]),
+                        row,
+                    );
+                }
+                ResultLine::Entry(index) => {
+                    let entry = state.entries[index];
+                    let selected = index == state.index;
+                    let style = if selected {
+                        theme.selected_style()
                     } else {
-                        theme.accent_style()
-                    },
-                ));
+                        theme.panel_style()
+                    };
+                    let (alias, desc) = if matches!(entry.action, Action::Command) {
+                        entry
+                            .hint
+                            .split_once(" · ")
+                            .unwrap_or(("", entry.hint.as_str()))
+                    } else {
+                        ("", entry.hint.as_str())
+                    };
+                    let key = shortcut(entry.action);
+                    let trailing = if rows.width < 18 || key.is_empty() {
+                        String::new()
+                    } else if !alias.is_empty() && rows.width >= 45 {
+                        format!("{}   {key} ", fit(alias, 10))
+                    } else {
+                        format!("{key} ")
+                    };
+                    let room = rows.width.saturating_sub(text_width(&trailing) + 3);
+                    let name = fit(&entry.text, room.saturating_sub(1));
+                    let gap = room.saturating_sub(text_width(&name));
+                    let column = if matches!(entry.action, Action::Command) {
+                        24
+                    } else {
+                        15
+                    };
+                    let indent = if room >= column + 12 {
+                        column.saturating_sub(text_width(&name)).max(3)
+                    } else {
+                        3
+                    };
+                    let hint = if gap >= indent + 4 {
+                        fit(desc, gap - indent - 1)
+                    } else {
+                        "".into()
+                    };
+                    let padding = gap.saturating_sub(text_width(&hint));
+                    let lead = padding.min(indent);
+                    let line = Line::from(vec![
+                        Span::styled(if selected { " › " } else { "   " }, theme.accent_style()),
+                        Span::raw(name),
+                        Span::raw(" ".repeat(lead as usize)),
+                        Span::styled(
+                            hint,
+                            theme
+                                .muted_style()
+                                .remove_modifier(ratatui::style::Modifier::BOLD),
+                        ),
+                        Span::raw(" ".repeat((padding - lead) as usize)),
+                        Span::styled(
+                            trailing,
+                            if selected {
+                                theme.title_style()
+                            } else {
+                                theme.accent_soft_style()
+                            },
+                        ),
+                    ]);
+                    frame.render_widget(Paragraph::new(line).style(style), row);
+                }
             }
-            spans.push(Span::raw(title));
-            spans.push(Span::raw(
-                " ".repeat(padding.saturating_sub(text_width(&desc)) as usize),
-            ));
-            spans.push(Span::styled(desc, theme.muted_style()));
-            frame.render_widget(Paragraph::new(Line::from(spans)).style(style), row);
         }
     }
 }
@@ -231,9 +358,8 @@ pub fn mouse<D: DataSource>(area: Rect, app: &mut App<D>, event: MouseEvent) -> 
         MouseEventKind::Down(MouseButton::Left)
             if contains(l.rows, x, y) && !state.confirm && state.help.is_none() =>
         {
-            let index = l.first + usize::from(y - l.rows.y);
-            if index < state.entries.len() {
-                state.select(index);
+            if let Some(ResultLine::Entry(index)) = l.lines.get(usize::from(y - l.rows.y)) {
+                state.select(*index);
                 return app.submit_palette();
             }
         }

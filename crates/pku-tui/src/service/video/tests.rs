@@ -6,7 +6,7 @@ fn transfer() -> Transfer<'static> {
     static CANCEL: AtomicBool = AtomicBool::new(false);
     Transfer {
         cancel: &CANCEL,
-        report: &|_, _, _| {},
+        report: &|_, _, _, _| {},
     }
 }
 
@@ -383,7 +383,7 @@ async fn publish_before_cleaning_replay() -> Result<()> {
     let cancel = AtomicBool::new(false);
     let transfer = Transfer {
         cancel: &cancel,
-        report: &|_, _, _| {},
+        report: &|_, _, _, _| {},
     };
     let paths = [merged.clone()];
     let run = || {
@@ -477,7 +477,7 @@ async fn ts_fallback_preserves_previous_recording_and_only_cleans_on_success() -
     let cancel = AtomicBool::new(false);
     let transfer = Transfer {
         cancel: &cancel,
-        report: &|_, _, _| {},
+        report: &|_, _, _, _| {},
     };
     let run = || {
         transfer.finish_hls(

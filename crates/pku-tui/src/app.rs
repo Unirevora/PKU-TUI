@@ -12,11 +12,13 @@ use crate::theme::{Theme, ThemeMode};
 mod actions;
 mod data;
 mod input;
+mod meter;
 mod model;
 pub(crate) mod palette;
 mod selectors;
 mod tasks;
 
+pub(crate) use data::runs_in_week;
 use model::VIEW_COUNT;
 pub use model::{
     AppAction, SETTINGS_ROWS, SessionState, SettingsItem, SettingsRow, UiButton, View,
@@ -26,6 +28,31 @@ pub use model::{
 pub(crate) use model::{
     ConfirmDialog, InputField, InputModal, InputPurpose, OtpModal, StatusEntry, StatusLevel,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WorkFilter {
+    All,
+    Pending,
+    Graded,
+}
+
+impl WorkFilter {
+    pub const ALL: [Self; 3] = [Self::All, Self::Pending, Self::Graded];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::Pending => "待交",
+            Self::Graded => "已评分",
+        }
+    }
+    fn includes(self, a: &Assignment) -> bool {
+        match self {
+            Self::All => true,
+            Self::Pending => a.can_submit(),
+            Self::Graded => a.grade.is_some(),
+        }
+    }
+}
 
 pub struct App<D: DataSource> {
     pub(crate) demo: bool,
@@ -53,6 +80,7 @@ pub struct App<D: DataSource> {
     pub(crate) settings_dropdown: Option<SettingsItem>,
     pub(crate) settings_dropdown_index: usize,
     pub(crate) tasks: Vec<TaskProgress>,
+    meters: HashMap<TaskId, meter::Meter>,
     pub(crate) task_requests: HashMap<TaskId, TaskRequest>,
     pub(crate) task_logs: HashMap<TaskId, Vec<String>>,
     pub(crate) selected_task: Option<TaskId>,
@@ -71,11 +99,13 @@ pub struct App<D: DataSource> {
     course_dropdown_viewport: usize,
     pub(crate) course_dropdown_offset: usize,
     pub(crate) announcements_scope: Option<String>,
+    pub(crate) work_filter: WorkFilter,
     pub(crate) assignments_scope: Option<String>,
     pub(crate) contents_scope: Option<String>,
     pub(crate) replays_scope: Option<String>,
     pub(crate) ta_scope: Option<String>,
     pub(crate) text_pane: std::cell::RefCell<crate::ui::text::TextPane>,
+    pub(crate) attachment_cursor: Option<usize>,
     pub(crate) detail_open: bool,
     pub(crate) detail_scroll: u16,
     pub(crate) detail_page: u16,
@@ -132,6 +162,7 @@ impl<D: DataSource> App<D> {
             settings_dropdown: None,
             settings_dropdown_index: 0,
             tasks: Vec::new(),
+            meters: HashMap::new(),
             task_requests: HashMap::new(),
             task_logs: HashMap::new(),
             selected_task: None,
@@ -151,10 +182,12 @@ impl<D: DataSource> App<D> {
             course_dropdown_offset: 0,
             announcements_scope: None,
             assignments_scope: None,
+            work_filter: WorkFilter::All,
             contents_scope: None,
             replays_scope: None,
             ta_scope: None,
             text_pane: Default::default(),
+            attachment_cursor: None,
             detail_open: false,
             detail_scroll: 0,
             detail_page: 1,
@@ -258,6 +291,9 @@ impl<D: DataSource> App<D> {
 
     pub fn set_view_error(&mut self, view: View, error: Option<String>) {
         if error.is_some() {
+            if self.view == view {
+                self.attachment_cursor = None;
+            }
             self.view_loaded[view.index()] = false;
         }
         self.view_errors[view.index()] = error;
@@ -513,6 +549,7 @@ impl<D: DataSource> App<D> {
             self.view_history.remove(0);
         }
         self.view = view;
+        self.attachment_cursor = None;
         if view == View::Settings {
             self.system_path = crate::system_path::PathSetting::read();
         }
@@ -554,6 +591,7 @@ impl<D: DataSource> App<D> {
     }
 
     fn follow_selection_change(&mut self) {
+        self.attachment_cursor = None;
         if self.view == View::Settings {
             self.follow_settings_selection();
             return;
@@ -569,6 +607,7 @@ impl<D: DataSource> App<D> {
         let view = self.view;
         let viewport = self.list_viewports[view.index()].max(1);
         let max_offset = self.visible_len(view).saturating_sub(viewport) as i32;
+        self.list_follow[view.index()] = false;
         let offset = self.list_offsets[view.index()] as i32 + delta;
         self.list_offsets[view.index()] = offset.clamp(0, max_offset) as usize;
     }
@@ -579,6 +618,9 @@ impl<D: DataSource> App<D> {
     }
 
     pub fn open_detail(&mut self) {
+        if self.view == View::Announcements && self.visible_announcements().is_empty() {
+            return;
+        }
         if self.view == View::Courses {
             self.commit_course_selection();
         }
@@ -629,15 +671,64 @@ impl<D: DataSource> App<D> {
         self.rows_changed(View::Announcements);
     }
 
-    pub fn set_assignments(&mut self, mut items: Vec<Assignment>) {
+    pub(crate) fn set_work_filter(&mut self, scope: WorkFilter) {
+        self.work_filter = scope;
+        self.detail_open = false;
+        self.set_filter(self.filter().to_owned());
+    }
+
+    pub(crate) fn work_counts(&self) -> [usize; 3] {
+        let mut counts = [0; 3];
+        for item in &self.assignments {
+            if self
+                .assignments_scope
+                .as_ref()
+                .is_none_or(|id| id == &item.course_id)
+            {
+                for (i, filter) in WorkFilter::ALL.into_iter().enumerate() {
+                    counts[i] += usize::from(filter.includes(item));
+                }
+            }
+        }
+        counts
+    }
+
+    pub fn set_assignments(&mut self, items: Vec<Assignment>) {
+        let selection = self
+            .visible_assignments()
+            .get(self.selections[View::Assignments.index()])
+            .map(|a| (a.course_id.clone(), a.id.clone()));
+        self.replace_assignments(items, selection);
+    }
+
+    fn replace_assignments(
+        &mut self,
+        mut items: Vec<Assignment>,
+        selection: Option<(String, String)>,
+    ) {
         items.sort_by_cached_key(|item| {
             (
+                !item.can_submit(),
                 item.grade_only(),
                 time_key(item.deadline.as_deref()).unwrap_or(chrono::NaiveDateTime::MAX),
             )
         });
         self.assignments = items;
         self.rows_changed(View::Assignments);
+        if let Some((course, id)) = selection {
+            let idx = self
+                .visible_assignments()
+                .iter()
+                .position(|a| a.id == id && a.course_id == course);
+            if let Some(i) = idx {
+                self.selections[View::Assignments.index()] = i;
+                self.adjust_list_offset(
+                    View::Assignments,
+                    i,
+                    self.list_viewport(View::Assignments),
+                );
+            }
+        }
     }
 
     pub fn set_course_table(&mut self, mut table: Vec<CourseTableEntry>) {
@@ -721,6 +812,7 @@ impl<D: DataSource> App<D> {
     #[cfg(test)]
     pub fn set_tasks(&mut self, records: Vec<TaskRecord>) {
         self.tasks.clear();
+        self.meters.clear();
         self.task_requests.clear();
         self.task_logs.clear();
         for record in records {
@@ -762,7 +854,12 @@ impl<D: DataSource> App<D> {
                     })
                 {
                     item.submitted = true;
-                    self.rows_changed(View::Assignments);
+                    let selection = self
+                        .visible_assignments()
+                        .get(self.selections[View::Assignments.index()])
+                        .map(|a| (a.course_id.clone(), a.id.clone()));
+                    let items = std::mem::take(&mut self.assignments);
+                    self.replace_assignments(items, selection);
                 }
                 if progress.status == crate::domain::TaskStatus::Done
                     && let Some(request) = self.task_requests.get(&progress.id)
@@ -805,6 +902,9 @@ impl<D: DataSource> App<D> {
         self.filter_editing = false;
         self.filter_draft.clear();
         self.rows_changed(self.view);
+        if self.view == View::Announcements && self.visible_announcements().is_empty() {
+            self.detail_open = false;
+        }
     }
 
     pub fn set_otp_modal(&mut self, open: bool) {
@@ -895,6 +995,9 @@ impl<D: DataSource> App<D> {
     }
 
     fn rows_changed(&mut self, view: View) {
+        if view == self.view {
+            self.attachment_cursor = None;
+        }
         self.filtered_indices[view.index()].take();
         self.clamp_selection(view);
         self.adjust_list_offset(
@@ -922,7 +1025,7 @@ impl<D: DataSource> App<D> {
 }
 
 // The service normalizes Blackboard timestamps to YYYY-MM-DD HH:MM.
-fn time_key(value: Option<&str>) -> Option<chrono::NaiveDateTime> {
+pub(crate) fn time_key(value: Option<&str>) -> Option<chrono::NaiveDateTime> {
     let s = value?.trim();
     chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M")
         .ok()

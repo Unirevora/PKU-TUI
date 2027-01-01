@@ -25,7 +25,8 @@ pub fn render<D: DataSource>(
         && (app.is_view_loading(view)
             || (app.is_loading() && app.session() != crate::app::SessionState::Authenticated));
     let inner = layout::block_inner(area);
-    let focused = !app.detail_open() || layout.detail.is_none();
+    let focused =
+        (!app.detail_open() && app.attachment_cursor.is_none()) || layout.detail.is_none();
     let count = if loading {
         "加载中".into()
     } else if len > 0 {
@@ -33,7 +34,26 @@ pub fn render<D: DataSource>(
     } else {
         format!("{len} 项")
     };
-    let label = format!(" {} ", view.label());
+    let pending = if view == View::Assignments && len > 0 {
+        app.visible_assignments()
+            .get(layout.list_offset)
+            .map(|a| a.can_submit())
+    } else {
+        None
+    };
+    let name = match pending {
+        Some(true) => format!("待提交  {}", layout.work_break.unwrap_or(len)),
+        Some(false) => format!("已交与成绩  {}", len - layout.work_break.unwrap_or(0)),
+        None => view.label().to_owned(),
+    };
+    let label = if view == View::Assignments
+        && layout.work_filters.is_empty()
+        && app.work_filter != crate::app::WorkFilter::All
+    {
+        format!(" ← {} → ", app.work_filter.label())
+    } else {
+        format!(" {name} ")
+    };
     let available = inner
         .width
         .saturating_sub(layout::text_width(&label) + layout::text_width(&count) + 3);
@@ -48,9 +68,15 @@ pub fn render<D: DataSource>(
         String::new()
     };
     let block = super::panels::pane(theme)
-        .style(theme.panel_style())
         .title(Line::from(vec![
-            Span::styled(label, theme.title_style()),
+            Span::styled(
+                label,
+                if focused {
+                    theme.title_style()
+                } else {
+                    theme.muted_style()
+                },
+            ),
             Span::styled(context, theme.accent_soft_style()),
         ]))
         .title(Line::from(Span::styled(format!(" {count} "), theme.muted_style())).right_aligned());
@@ -98,11 +124,54 @@ pub fn render<D: DataSource>(
         return;
     }
 
+    if view == View::Tasks {
+        let tasks = app.task_rows();
+        for row in &layout.task_list {
+            if let Some(task) = tasks.get(row.index) {
+                super::tasks::render_row(
+                    frame,
+                    row,
+                    app,
+                    task,
+                    theme,
+                    app.selected_index() == row.index,
+                );
+            }
+        }
+        super::scrollbar::render(
+            frame,
+            area,
+            len,
+            layout.list_visible_count,
+            layout.list_offset,
+            theme,
+        );
+        return;
+    }
     let offset = layout.list_offset;
     let end = len.min(offset + layout.list_visible_count);
+    let divider = layout::work_divider(layout);
+    if let Some(line) = divider {
+        let label = format!("已交与成绩  {} ", len - layout.work_break.unwrap());
+        let width = inner.width.saturating_sub(layout::text_width(&label) + 1);
+        let caption = Line::from(vec![
+            Span::raw(label),
+            Span::styled("─".repeat(width as usize), theme.border_style()),
+        ]);
+        frame.render_widget(
+            Paragraph::new(caption).style(theme.muted_style()),
+            Rect {
+                y: inner.y + line,
+                height: 1,
+                ..inner
+            },
+        );
+    }
     for index in offset..end {
         let row = Rect {
-            y: inner.y + layout.list_stride * (index - offset) as u16,
+            y: inner.y
+                + layout.list_stride * (index - offset) as u16
+                + u16::from(divider.is_some() && layout.work_break.is_some_and(|at| index >= at)),
             height: 2.min(inner.height),
             ..inner
         };
@@ -131,67 +200,76 @@ pub fn render<D: DataSource>(
         } else {
             theme.foreground_style()
         };
-        let course_id = match view {
-            View::Announcements => app
-                .visible_announcements()
-                .get(index)
-                .map(|row| &row.course_id),
-            View::Assignments => app
-                .visible_assignments()
-                .get(index)
-                .map(|row| &row.course_id),
-            _ => None,
+        let status_width = status.as_ref().map_or(0, |(s, _)| layout::text_width(s));
+        let on_top = view == View::Assignments && status_width + 10 <= width;
+        let name_width = if on_top {
+            width - status_width - 2
+        } else {
+            width
         };
-        let mut title_width = width;
-        if let Some(id) = course_id
-            && app.picker_course().is_none()
-            && width >= 14
-        {
-            let course = app.course_name(id);
-            let cells = (width / 3)
-                .max(8)
-                .max(width.saturating_sub(layout::text_width(title).max(8) + 2));
-            let label = layout::fit(&course, cells);
-            let used = layout::text_width(&label);
-            title_width = width.saturating_sub(used + 2);
-            buf.set_string(x + width - used, row.y, label, theme.accent_soft_style());
-        }
         buf.set_stringn(
             x,
             row.y,
-            layout::fit(title, title_width),
-            title_width as usize,
+            layout::fit(title, name_width),
+            name_width as usize,
             title_style,
         );
         if row.height < 2 {
             continue;
         }
         let mut space = width;
-        if let Some((label, style)) = status {
-            let cells = layout::text_width(&label);
-            if cells <= width {
-                space = width.saturating_sub(cells + 2);
-                buf.set_string(
-                    x + width - cells,
-                    row.y + 1,
-                    label,
-                    style.add_modifier(Modifier::BOLD),
-                );
+        if let Some((label, style)) = status
+            && status_width <= width
+        {
+            if !on_top {
+                space = width.saturating_sub(status_width + 2);
             }
+            buf.set_string(
+                x + width - status_width,
+                row.y + u16::from(!on_top),
+                label,
+                style,
+            );
         }
         buf.set_stringn(
             x,
             row.y + 1,
             layout::fit(&subtitle, space),
             space as usize,
-            if selected {
-                theme.accent_style()
-            } else {
-                theme.muted_style()
-            },
+            theme.muted_style(),
         );
     }
     super::scrollbar::render(frame, area, len, layout.list_visible_count, offset, theme);
+}
+
+fn short_date(value: Option<&str>, deadline: bool) -> String {
+    let Some(raw) = value else {
+        return if deadline {
+            "无截止时间"
+        } else {
+            "未知时间"
+        }
+        .into();
+    };
+    let Some(date) = crate::app::time_key(value) else {
+        return raw.to_owned();
+    };
+    let now = crate::domain::beijing_now();
+    let days = (date.date() - now.date()).num_days();
+    let has_time = raw.contains(':');
+    let day = match days {
+        0 => "今天".to_string(),
+        1 => "明天".to_string(),
+        -1 if !deadline => "昨天".to_string(),
+        _ => date.format("%m/%d").to_string(),
+    };
+    if deadline && (days < 0 || (has_time && date < now)) {
+        format!("已过期 {day}")
+    } else if has_time {
+        format!("{} {}", day, date.format("%H:%M"))
+    } else {
+        day
+    }
 }
 
 type RowText<'a> = (&'a str, String, Option<(Cow<'static, str>, Style)>);
@@ -217,38 +295,54 @@ fn row_text<'a, D: DataSource>(
         }
         View::Announcements => {
             let item = app.visible_announcements().get(index).unwrap();
+            let when = short_date(item.time.as_deref(), false);
+            let course = if app.picker_course().is_none() {
+                format!("{} · ", app.course_name(&item.course_id))
+            } else {
+                String::new()
+            };
             (
                 &item.title,
-                item.time.as_deref().unwrap_or("未知时间").into(),
+                format!("{course}{when}"),
                 (!item.attachments.is_empty())
                     .then_some(("附件".into(), theme.accent_soft_style())),
             )
         }
         View::Assignments => {
             let item = app.visible_assignments().get(index).unwrap();
-            let subtitle = if item.grade_only() {
-                "课程成绩"
+            let subtitle = if app.picker_course().is_none() {
+                app.course_name(&item.course_id)
+            } else if item.grade_only() {
+                "课程成绩".to_owned()
+            } else if item.can_submit() {
+                "未提交".to_owned()
             } else {
-                item.deadline.as_deref().unwrap_or("无截止时间")
+                short_date(item.deadline.as_deref(), false)
             };
             let status = if let Some(grade) = &item.grade {
-                let full = format!("已评分 {}", grade.label());
-                let short = format!("已评分 {}", grade.score);
-                let label = if layout::text_width(subtitle) + 2 + layout::text_width(&full) <= width
-                {
-                    full.into()
-                } else if layout::text_width(&short) <= width {
-                    short.into()
-                } else {
-                    "已评分".into()
-                };
-                (label, theme.grade_style())
+                let mut label = format!("已评分 {}", grade.label());
+                if layout::text_width(&label) + 10 > width {
+                    label = format!("已评分 {}", grade.score);
+                }
+                if layout::text_width(&label) > width {
+                    label = "已评分".into();
+                }
+                (Cow::Owned(label), theme.success_style())
             } else if item.submitted {
-                ("已提交".into(), theme.accent_soft_style())
+                ("已提交".into(), theme.muted_style())
             } else {
-                ("未提交".into(), theme.warning_style())
+                let time = short_date(item.deadline.as_deref(), true);
+                let label = if layout::text_width(&time) > width {
+                    "未提交".to_string()
+                } else {
+                    time
+                };
+                (
+                    label.into(),
+                    theme.warning_style().add_modifier(Modifier::BOLD),
+                )
             };
-            (&item.title, subtitle.into(), Some(status))
+            (&item.title, subtitle, Some(status))
         }
         View::CourseContent => {
             let item = app.visible_contents().get(index).unwrap();
@@ -320,30 +414,6 @@ fn row_text<'a, D: DataSource>(
                     item.entries.len()
                 ),
                 None,
-            )
-        }
-        View::Tasks => {
-            use crate::domain::TaskStatus;
-            let task = app.task_rows().get(index).unwrap();
-            let style = match task.status {
-                TaskStatus::Done => theme.success_style(),
-                TaskStatus::Failed => theme.error_style(),
-                TaskStatus::Cancelled => theme.muted_style(),
-                _ => theme.accent_style(),
-            };
-            let summary = match task.total {
-                Some(n) if n > 0 && task.status.active() => format!(
-                    "{:.0}% · {} / {}",
-                    100.0 * task.completed as f64 / n as f64,
-                    task.completed,
-                    n
-                ),
-                _ => task.message.clone().unwrap_or_default(),
-            };
-            (
-                app.task_title(task),
-                summary,
-                Some((task.status.label().into(), style)),
             )
         }
         View::Thesis => {

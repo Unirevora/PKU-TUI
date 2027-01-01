@@ -7,7 +7,10 @@ use crate::app::{App, View};
 use crate::data::DataSource;
 use crate::theme::Theme;
 
-use super::layout;
+use super::{
+    layout,
+    timetable::{Clock, hours},
+};
 
 const DAYS: [&str; 7] = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
 const PERIOD_WIDTH: u16 = 4;
@@ -43,6 +46,7 @@ fn render_agenda<D: DataSource>(
     theme: &Theme,
     first: usize,
     capacity: usize,
+    clock: &Clock,
 ) {
     let inner = layout::block_inner(area);
     if inner.is_empty() {
@@ -63,10 +67,18 @@ fn render_agenda<D: DataSource>(
             ..inner
         };
         let day = DAYS[(entry.day.saturating_sub(1) as usize).min(6)];
-        let slot = format!(" {day} {}–{} 节  ", entry.start, entry.end);
+        let live = clock.live(entry);
+        let mark = if live {
+            "上课中 "
+        } else if entry.day == clock.day {
+            "今天 "
+        } else {
+            ""
+        };
+        let slot = format!(" {mark}{day} {}–{} 节  ", entry.start, entry.end);
         let width = rect.width.saturating_sub(layout::text_width(&slot));
         let label = Line::from(vec![
-            Span::styled(slot, theme.accent_soft_style()),
+            Span::raw(slot),
             Span::raw(layout::fit(&entry.title, width)),
         ]);
         let info = format!(
@@ -74,15 +86,25 @@ fn render_agenda<D: DataSource>(
             entry.location.as_deref().unwrap_or("地点未提供"),
             entry.weeks.as_deref().unwrap_or("周次未提供")
         );
-        let meta = Line::styled(layout::fit(&info, rect.width), theme.muted_style());
-        let style = if row + first == app.selected_index() {
-            theme.selected_style()
-        } else {
-            theme.base_style()
-        };
+        let meta = Line::from(layout::fit(&info, rect.width));
+        let selected = row + first == app.selected_index();
+        let style = course_style(theme, &entry.title, selected, live);
         frame.render_widget(Paragraph::new(vec![label, meta]).style(style), rect);
     }
     super::scrollbar::render(frame, area, entries.len(), capacity, first, theme);
+}
+
+fn course_style(theme: &Theme, name: &str, selected: bool, live: bool) -> ratatui::style::Style {
+    if live {
+        let style = theme.active_tab_style();
+        if selected {
+            style.add_modifier(ratatui::style::Modifier::UNDERLINED)
+        } else {
+            style
+        }
+    } else {
+        theme.course_block_style(name, selected)
+    }
 }
 
 struct Grid {
@@ -159,6 +181,16 @@ impl Grid {
 }
 
 pub fn render<D: DataSource>(frame: &mut Frame, area: Rect, app: &App<D>, theme: &Theme) {
+    render_at(frame, area, app, theme, &Clock::now(app.table_week));
+}
+
+fn render_at<D: DataSource>(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App<D>,
+    theme: &Theme,
+    clock: &Clock,
+) {
     let entries = app.visible_table();
     let mut block = super::panels::pane(theme).title(Span::styled(" 课表 ", theme.title_style()));
     if !app.filter().is_empty() {
@@ -173,9 +205,24 @@ pub fn render<D: DataSource>(frame: &mut Frame, area: Rect, app: &App<D>, theme:
             .right_aligned(),
         );
     }
+    if let Some(live) = entries.iter().find(|e| clock.live(e))
+        && app.filter().is_empty()
+        && area.width >= 26
+    {
+        block = block.title(
+            Line::styled(
+                format!(
+                    " ● 上课中  {} ",
+                    layout::fit(&live.title, area.width.saturating_sub(22))
+                ),
+                theme.title_style(),
+            )
+            .right_aligned(),
+        );
+    }
     frame.render_widget(block, area);
     if let Some((first, capacity)) = agenda_window(area, app.selected_index(), entries.len()) {
-        render_agenda(frame, area, app, theme, first, capacity);
+        render_agenda(frame, area, app, theme, first, capacity, clock);
         return;
     }
     let grid = Grid::new(area, app);
@@ -193,13 +240,24 @@ pub fn render<D: DataSource>(frame: &mut Frame, area: Rect, app: &App<D>, theme:
         period_label,
     );
     for (day, &column) in grid.days.iter().enumerate() {
-        let style = if day < 5 {
-            theme.title_style()
+        let today = day + 1 == usize::from(clock.day);
+        let style = if today {
+            theme.active_tab_style()
+        } else if day < 5 {
+            theme.heading_style()
         } else {
             theme.accent_soft_style()
         };
         frame.render_widget(
-            Paragraph::new(DAYS[day]).style(style).centered(),
+            Paragraph::new(if today && column.width >= 9 {
+                format!("{} 今天", DAYS[day])
+            } else if today {
+                "今天".to_owned()
+            } else {
+                DAYS[day].to_owned()
+            })
+            .style(style)
+            .centered(),
             Rect {
                 y: grid.inner.y,
                 height: 1,
@@ -214,7 +272,11 @@ pub fn render<D: DataSource>(frame: &mut Frame, area: Rect, app: &App<D>, theme:
         let period = grid.first + row;
         frame.render_widget(
             Paragraph::new(period.to_string())
-                .style(theme.muted_style())
+                .style(if clock.period.map(u16::from) == Some(period) {
+                    theme.button_style()
+                } else {
+                    theme.muted_style()
+                })
                 .centered(),
             Rect { y, ..period_label },
         );
@@ -228,18 +290,29 @@ pub fn render<D: DataSource>(frame: &mut Frame, area: Rect, app: &App<D>, theme:
                 continue;
             }
             let Some(index) = grid.cells[row as usize][day] else {
-                if ((period - 1) / 2).is_multiple_of(2) {
+                if day + 1 == usize::from(clock.day) {
+                    frame.render_widget(
+                        Block::default().style(theme.base_style().bg(theme.selection_bg)),
+                        cell,
+                    );
+                } else if ((period - 1) / 2).is_multiple_of(2) {
                     frame.render_widget(Block::default().style(theme.panel_style()), cell);
                 }
                 continue;
             };
             let entry = entries.get(index).unwrap();
             let selected = index == app.selected_index();
-            let style = theme.course_block_style(&entry.title, selected);
+            let live = clock.live(entry);
+            let style = course_style(theme, &entry.title, selected, live);
             let first = row == 0 || grid.cells[row as usize - 1][day] != Some(index);
             let mut lines = Vec::new();
             if first {
-                lines.push(Line::from(layout::fit(&entry.title, column.width)));
+                let title = if live {
+                    format!("● {}", entry.title)
+                } else {
+                    entry.title.clone()
+                };
+                lines.push(Line::from(layout::fit(&title, column.width).into_owned()));
             }
             let start_row = u16::from(entry.start).saturating_sub(grid.first) as usize;
             let line_number = offset - grid.row_offsets[start_row];
@@ -263,7 +336,10 @@ pub fn render<D: DataSource>(frame: &mut Frame, area: Rect, app: &App<D>, theme:
         );
         let width = grid.hint.width.saturating_sub(layout::text_width(&slot));
         let info = format!(
-            " {}  ·  周次  {}",
+            " {}{}  ·  周次  {}",
+            hours(entry)
+                .map(|time| format!("{time}  ·  "))
+                .unwrap_or_default(),
             entry.location.as_deref().unwrap_or("地点未提供"),
             entry.weeks.as_deref().unwrap_or("周次未提供")
         );
@@ -313,6 +389,43 @@ mod tests {
     use super::*;
     use crate::data::MockDataSource;
     use ratatui::{Terminal, backend::TestBackend};
+
+    #[compio::test]
+    async fn current_class_and_today_are_visible_in_both_layouts_and_all_themes() {
+        let mut app = App::<MockDataSource>::new();
+        app.load_all(&MockDataSource::new()).await.unwrap();
+        app.set_view(View::CourseTable);
+        app.select_index(1);
+        let time = chrono::NaiveDate::from_ymd_opt(2026, 9, 7)
+            .unwrap()
+            .and_hms_opt(8, 30, 0)
+            .unwrap();
+        let clock = Clock::at(time, 0, None);
+        for mode in crate::theme::ThemeMode::ALL {
+            let theme = Theme::for_mode(mode);
+            for w in [48, 120] {
+                let mut term = Terminal::new(TestBackend::new(w, 26)).unwrap();
+                term.draw(|f| render_at(f, f.area(), &app, &theme, &clock))
+                    .unwrap();
+                let buf = term.backend().buffer();
+                let text = buf
+                    .content
+                    .iter()
+                    .map(|c| c.symbol())
+                    .collect::<String>()
+                    .replace(' ', "");
+                assert!(text.contains("上课中数据结构与算法"));
+                if w >= 100 {
+                    assert!(text.contains("周一今天"));
+                }
+                assert!(
+                    buf.content
+                        .iter()
+                        .any(|c| c.bg == theme.accent && c.symbol() == "数")
+                );
+            }
+        }
+    }
 
     #[compio::test]
     async fn narrow_agenda_follows_the_selected_class_and_preserves_click_targets() {

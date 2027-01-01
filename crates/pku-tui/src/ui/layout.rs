@@ -6,7 +6,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, SETTINGS_ROWS, UiButton, View};
 use crate::data::DataSource;
-use crate::domain::{TaskId, TaskStatus};
+use crate::domain::{TaskId, TaskProgress};
 
 pub const REPLAY_HEADER: u16 = 5;
 
@@ -23,6 +23,9 @@ pub struct UiLayout {
     pub tabs: Rect,
     pub context: Rect,
     pub context_shortcut: Rect,
+    pub work_filters: Vec<(crate::app::WorkFilter, String, Rect)>,
+    pub back: Rect,
+    pub work_break: Option<usize>,
     pub filter: Rect,
     pub refresh: Rect,
     pub week_reset: Rect,
@@ -40,6 +43,9 @@ pub struct UiLayout {
     pub tasks_trigger: Rect,
     pub running_tasks: usize,
     pub buttons: Vec<(UiButton, Rect)>,
+    pub button_keys: bool,
+    pub task_list: Vec<TaskRow>,
+    pub task_max_scroll: usize,
     pub task_offset: usize,
     pub task_count: usize,
     pub task_rows: Vec<TaskRow>,
@@ -66,12 +72,20 @@ pub fn compute<D: DataSource>(area: Rect, app: &App<D>) -> UiLayout {
         ..area
     };
     super::footer::place_actions(&mut layout, app);
+    let reading = app.view() == View::Announcements
+        && app.detail_open()
+        && app.view_error(app.view()).is_none();
     let mut body = Rect {
         y: layout.tabs.bottom(),
         height: area.height - tab_rows - footer_height,
         ..area
     };
-    if body.height >= 4
+    if reading && body.height >= 4 {
+        layout.context = Rect { height: 1, ..body };
+        layout.back = Rect::new(body.x, body.y, body.width.min(12), 1);
+        body.y += 1;
+        body.height -= 1;
+    } else if body.height >= 4
         && (app.view().has_course_picker()
             || matches!(app.view(), View::CourseTable | View::Enrollment))
     {
@@ -82,9 +96,9 @@ pub fn compute<D: DataSource>(area: Rect, app: &App<D>) -> UiLayout {
         let mut available = row.width;
         let centered = app.view().has_course_picker() || app.view() == View::CourseTable;
         if available >= if centered { 62 } else { 42 } {
-            layout.refresh = Rect::new(row.right() - 6, row.y, 6, 1);
-            layout.filter = Rect::new(row.right() - 13, row.y, 6, 1);
-            available -= if centered { 28 } else { 14 };
+            layout.refresh = Rect::new(row.right() - 7, row.y, 6, 1);
+            layout.filter = Rect::new(row.right() - 16, row.y, 6, 1);
+            available -= if centered { 32 } else { 17 };
         }
         if centered && (app.view() != View::TaGrading || !app.picker_courses().is_empty()) {
             if !layout.filter.is_empty() {
@@ -98,7 +112,50 @@ pub fn compute<D: DataSource>(area: Rect, app: &App<D>) -> UiLayout {
             if app.view() == View::CourseTable {
                 layout.week_reset = label;
             } else {
-                layout.course_dropdown = label;
+                let offset = if row.width >= 32 { 5 } else { 1 };
+                let right = if layout.filter.is_empty() {
+                    row.right()
+                } else {
+                    layout.filter.x
+                };
+                let mut limit = right.saturating_sub(row.x + offset + 1);
+                if app.view() == View::Assignments {
+                    let counts = app.work_counts();
+                    for compact in [false, true] {
+                        let labels = crate::app::WorkFilter::ALL
+                            .into_iter()
+                            .zip(counts)
+                            .map(|(f, count)| {
+                                let label = if compact {
+                                    f.label().to_string()
+                                } else {
+                                    format!("{} {count}", f.label())
+                                };
+                                (f, label)
+                            })
+                            .collect::<Vec<_>>();
+                        let required = labels.iter().map(|(_, s)| text_width(s) + 2).sum::<u16>();
+                        if limit >= required + 14 {
+                            limit -= required + 2;
+                            let mut pos = row.x + offset + (title_width + 3).min(limit) + 2;
+                            for (f, s) in labels {
+                                let w = text_width(&s);
+                                layout
+                                    .work_filters
+                                    .push((f, s, Rect::new(pos, row.y, w, 1)));
+                                pos += w + 2;
+                            }
+                            break;
+                        }
+                    }
+                }
+                layout.context_shortcut = if offset == 5 {
+                    Rect::new(row.x, row.y, 3, 1)
+                } else {
+                    Rect::default()
+                };
+                layout.course_dropdown =
+                    Rect::new(row.x + offset, row.y, (title_width + 3).min(limit), 1);
             }
         }
     }
@@ -123,7 +180,12 @@ pub fn compute<D: DataSource>(area: Rect, app: &App<D>) -> UiLayout {
         let height = (app.picker_len().min(usize::from(area.height)) as u16)
             .saturating_add(2)
             .min(body.height + footer_height);
-        let x = area.x + area.width.saturating_sub(width) / 2;
+        let x = layout
+            .course_dropdown
+            .x
+            .saturating_sub(1)
+            .max(area.x)
+            .min(area.right().saturating_sub(width));
         let mut y = body.y;
         if y.saturating_add(height) > area.bottom() {
             y = area.bottom().saturating_sub(height);
@@ -139,7 +201,7 @@ pub fn compute<D: DataSource>(area: Rect, app: &App<D>) -> UiLayout {
     layout.main = main;
 
     let full_panel = matches!(app.view(), View::CourseTable | View::Settings | View::Help);
-    if full_panel {
+    if full_panel || reading {
         layout.detail = Some(main);
     } else if main.width >= 70 {
         let width = (main.width / 5 * 2).clamp(30, 60);
@@ -149,7 +211,7 @@ pub fn compute<D: DataSource>(area: Rect, app: &App<D>) -> UiLayout {
             width: main.width - width,
             ..main
         });
-    } else if app.detail_open() && main.width >= 30 {
+    } else if app.attachment_cursor.is_some() || (app.detail_open() && main.width >= 30) {
         layout.detail = Some(main);
     } else {
         layout.list = Some(main);
@@ -157,18 +219,33 @@ pub fn compute<D: DataSource>(area: Rect, app: &App<D>) -> UiLayout {
 
     if let Some(list) = layout.list {
         let inner = block_inner(list);
-        layout.list_visible_count = list_visible_count(inner.height);
+        if app.view() == View::Assignments && inner.height >= 5 {
+            let rows = app.visible_assignments();
+            let pending = rows.iter().take_while(|a| a.can_submit()).count();
+            layout.work_break = (pending > 0 && pending < rows.len()).then_some(pending);
+        }
+        let available = inner
+            .height
+            .saturating_sub(u16::from(layout.work_break.is_some()));
+        layout.list_visible_count = list_visible_count(available);
         // Spend spare lines on spacing only when the whole list fits.
-        layout.list_stride = if app.visible_len(app.view()) <= (inner.height as usize + 1) / 3 {
+        layout.list_stride = if app.visible_len(app.view()) <= (available as usize + 1) / 3 {
             3
         } else {
             2
         };
-        layout.list_offset = list_offset(app, inner.height);
+        layout.list_offset = list_offset(app, available);
+        if app.view() == View::Tasks {
+            let tasks = app.task_rows().iter().enumerate().collect::<Vec<_>>();
+            let follow = app.list_follow[View::Tasks.index()].then(|| app.selected_index());
+            (layout.task_list, layout.list_offset, _) =
+                task_window(inner, &tasks, app.list_offset(View::Tasks), follow, false);
+            layout.list_visible_count = layout.task_list.len();
+        }
     }
 
     if let Some(detail) = layout.detail {
-        let inner = block_inner(detail);
+        let inner = detail_inner(detail, app);
         if inner.width > 0 && inner.height > 0 {
             let button_row = Rect {
                 x: inner.x,
@@ -183,24 +260,33 @@ pub fn compute<D: DataSource>(area: Rect, app: &App<D>) -> UiLayout {
                 width: button_row.width.saturating_sub(gutter * 2),
                 ..button_row
             };
-            let mut placed = place_buttons(padded, &buttons);
+            let primary = app.primary_button();
+            let mut placed =
+                place_with_keys(padded, &buttons, 2, |button| button_key(button, primary));
+            if placed.len() == buttons.len() {
+                layout.button_keys = true;
+            } else {
+                placed = place_buttons(padded, &buttons);
+            }
             if placed.len() < buttons.len() {
                 placed = place_buttons(button_row, &buttons);
             }
+            // Preserve both actions on 30-column screens, even for submitted work.
+            if placed.len() < buttons.len() {
+                placed = place_with_keys(padded, &buttons, 0, |_| "");
+            }
             layout.buttons.extend(placed);
             if app.view() == View::Downloads {
-                let visible = button_row.y.saturating_sub(inner.y + REPLAY_HEADER) as usize / 2;
                 let tasks = app.visible_tasks();
                 layout.task_count = tasks.len();
-                layout.task_offset =
-                    (app.detail_scroll() as usize).min(layout.task_count.saturating_sub(visible));
-                let end = (layout.task_offset + visible).min(layout.task_count);
-                let padded = Rect {
-                    y: inner.y,
-                    height: inner.height,
+                let y = inner.y.saturating_add(REPLAY_HEADER);
+                let slot = Rect {
+                    y,
+                    height: button_row.y.saturating_sub(y),
                     ..padded
                 };
-                layout.task_rows = compute_task_rows(padded, &tasks[layout.task_offset..end]);
+                (layout.task_rows, layout.task_offset, layout.task_max_scroll) =
+                    task_window(slot, &tasks, app.detail_scroll() as usize, None, true);
             }
         }
     }
@@ -301,12 +387,28 @@ pub fn list_index_at<D: DataSource>(
     if !contains(inner, x, y) {
         return None;
     }
-    if (y - inner.y) % layout.list_stride >= 2 {
+    if app.view() == View::Tasks {
+        return layout
+            .task_list
+            .iter()
+            .find(|r| contains(r.rect, x, y))
+            .map(|r| r.index);
+    }
+    let mut dy = y - inner.y;
+    if let Some(boundary) = work_divider(layout) {
+        if dy == boundary {
+            return None;
+        }
+        if dy > boundary {
+            dy -= 1;
+        }
+    }
+    if dy % layout.list_stride >= 2 {
         return None;
     }
     let visible_count = layout.list_visible_count;
     let offset = layout.list_offset;
-    let row = ((y - inner.y) / layout.list_stride) as usize;
+    let row = (dy / layout.list_stride) as usize;
     if row >= visible_count {
         return None;
     }
@@ -358,16 +460,40 @@ pub fn sync_viewport<D: DataSource>(app: &mut App<D>, layout: &mut UiLayout) {
     };
     let inner = block_inner(list);
     let view = app.view();
-    let visible_count = list_visible_count(inner.height);
+    let visible_count = layout.list_visible_count;
     let previous_viewport = app.list_viewport(view);
     app.set_list_viewport(view, visible_count);
+    if view == View::Tasks {
+        app.set_list_offset(view, layout.list_offset);
+        return;
+    }
     if previous_viewport != visible_count {
         app.follow_list_selection(view);
         app.adjust_list_offset(view, app.selected_index(), visible_count);
     }
-    let offset = list_offset(app, inner.height);
+    let offset = list_offset(
+        app,
+        inner
+            .height
+            .saturating_sub(u16::from(layout.work_break.is_some())),
+    );
     app.set_list_offset(view, offset);
     layout.list_offset = offset;
+}
+
+pub fn work_divider(layout: &UiLayout) -> Option<u16> {
+    let index = layout.work_break?;
+    let row = index.checked_sub(layout.list_offset)?;
+    (row > 0 && row < layout.list_visible_count).then(|| row as u16 * layout.list_stride)
+}
+
+pub fn detail_inner<D: DataSource>(area: Rect, app: &App<D>) -> Rect {
+    let mut r = block_inner(area);
+    if app.view() == View::Announcements && app.detail_open() && r.width > 84 {
+        r.x += (r.width - 84) / 2;
+        r.width = 84;
+    }
+    r
 }
 
 pub fn block_inner(area: Rect) -> Rect {
@@ -454,24 +580,13 @@ fn detail_buttons<D: DataSource>(app: &App<D>) -> Vec<UiButton> {
     let mut buttons = Vec::with_capacity(3);
     buttons.extend(app.primary_button());
     match app.view() {
-        View::Assignments => {
-            if app
-                .visible_assignments()
-                .get(app.selected_index())
-                .is_some_and(|item| !item.attachments.is_empty())
-            {
-                buttons.push(UiButton::DownloadAttachment);
-            }
-        }
-        View::CourseContent => {
-            if buttons.contains(&UiButton::DownloadReplay)
-                && app
-                    .visible_contents()
-                    .get(app.selected_index())
-                    .is_some_and(|item| !item.attachments.is_empty())
-            {
-                buttons.push(UiButton::DownloadContent);
-            }
+        View::Assignments | View::CourseContent
+            if app.view_error(app.view()).is_none()
+                && (app.view() == View::Assignments
+                    || buttons.contains(&UiButton::DownloadReplay))
+                && !app.attachments().is_empty() =>
+        {
+            buttons.push(UiButton::DownloadAllAttachments);
         }
         View::Tasks if app.current_task().is_some_and(|task| task.status.active()) => {
             buttons.push(UiButton::StopSelectedTask)
@@ -504,6 +619,33 @@ fn detail_buttons<D: DataSource>(app: &App<D>) -> Vec<UiButton> {
 }
 
 pub(super) fn place_buttons(row: Rect, buttons: &[UiButton]) -> Vec<(UiButton, Rect)> {
+    place_with_keys(row, buttons, 2, |_| "")
+}
+
+pub(super) fn button_key(button: UiButton, primary: Option<UiButton>) -> &'static str {
+    match button {
+        UiButton::StopSelectedTask | UiButton::StopAutoEnroll => "x ",
+        UiButton::TaUploadGrades => "u ",
+        UiButton::DownloadAllAttachments if primary == Some(UiButton::DownloadReplay) => "",
+        UiButton::DownloadAllAttachments
+        | UiButton::TaDownloadGrades
+        | UiButton::ThesisDownload => "d ",
+        UiButton::DownloadContent | UiButton::SaveContentText | UiButton::DownloadReplay
+            if primary == Some(button) =>
+        {
+            "d "
+        }
+        _ if primary == Some(button) => "Space ",
+        _ => "",
+    }
+}
+
+fn place_with_keys(
+    row: Rect,
+    buttons: &[UiButton],
+    padding: u16,
+    key: impl Fn(UiButton) -> &'static str,
+) -> Vec<(UiButton, Rect)> {
     let mut placed = Vec::new();
     if row.width == 0 || row.height == 0 {
         return placed;
@@ -511,7 +653,7 @@ pub(super) fn place_buttons(row: Rect, buttons: &[UiButton]) -> Vec<(UiButton, R
     let right = row.x.saturating_add(row.width);
     let mut x = row.x;
     for button in buttons {
-        let width = text_width(button.label()) + 2;
+        let width = text_width(button.label()) + padding + text_width(key(*button));
         if width == 0 || x.saturating_add(width) > right {
             break;
         }
@@ -529,41 +671,52 @@ pub(super) fn place_buttons(row: Rect, buttons: &[UiButton]) -> Vec<(UiButton, R
     placed
 }
 
-fn compute_task_rows(inner: Rect, tasks: &[(usize, &crate::domain::TaskProgress)]) -> Vec<TaskRow> {
-    let mut rows = Vec::with_capacity(tasks.len());
-    let mut y = inner.y.saturating_add(REPLAY_HEADER);
-    for &(index, task) in tasks {
-        let rect = Rect {
-            x: inner.x,
-            y,
-            width: inner.width,
-            height: 2,
-        };
-        let stop = if matches!(task.status, TaskStatus::Running | TaskStatus::Pending) {
-            let label = " 停止 ";
-            let width = text_width(label);
-            if inner.width > width {
-                Some(Rect {
-                    x: inner.x.saturating_add(inner.width).saturating_sub(width),
-                    y,
-                    width,
-                    height: 1,
-                })
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+/// Both task panes use these exact row bounds for painting and mouse hit testing.
+/// Scroll offsets count tasks so that a completed row above the viewport does not shift its contents.
+fn task_window(
+    area: Rect,
+    tasks: &[(usize, &TaskProgress)],
+    requested: usize,
+    follow: Option<usize>,
+    buttons: bool,
+) -> (Vec<TaskRow>, usize, usize) {
+    if area.is_empty() || tasks.is_empty() {
+        return (vec![], 0, 0);
+    }
+    let height = |task: &TaskProgress| (1 + u16::from(task.status.active())).min(area.height);
+    let first_for_end = |mut end: usize| {
+        let mut left = area.height;
+        while end > 0 && height(tasks[end - 1].1) <= left {
+            left -= height(tasks[end - 1].1);
+            end -= 1;
+        }
+        end
+    };
+    let max = first_for_end(tasks.len());
+    let mut offset = requested.min(max);
+    if let Some(index) = follow.filter(|i| *i < tasks.len()) {
+        offset = offset.clamp(first_for_end(index + 1), index);
+    }
+    let mut rows = Vec::new();
+    let mut y = area.y;
+    for &(index, task) in &tasks[offset..] {
+        let height = height(task);
+        if height > area.bottom() - y {
+            break;
+        }
+        let rect = Rect { y, height, ..area };
+        let w = text_width(" 停止 ");
+        let stop = (buttons && task.status.active() && area.width > w + 5)
+            .then(|| Rect::new(area.right() - w, y, w, 1));
         rows.push(TaskRow {
             index,
             id: task.id.clone(),
             rect,
             stop,
         });
-        y += 2;
+        y += height;
     }
-    rows
+    (rows, offset, max)
 }
 
 #[cfg(test)]

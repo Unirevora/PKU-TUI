@@ -81,7 +81,7 @@ pub fn render<D: DataSource>(frame: &mut Frame, layout: &UiLayout, app: &App<D>,
         let style = if view == app.view() {
             theme.active_tab_style()
         } else {
-            theme.foreground_style()
+            theme.muted_style()
         };
         frame.render_widget(Span::styled(view.tab_label(), style), rect);
     }

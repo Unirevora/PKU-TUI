@@ -37,6 +37,54 @@ fn request(dir: &Path, files: Vec<ContentFile>) -> TaskRequest {
 }
 
 #[compio::test]
+async fn announcement_saves_only_the_chosen_attachment_then_the_whole_batch() -> Result<()> {
+    use crate::app::{App, AppAction, UiButton, View};
+    use crate::data::MockDataSource;
+    use crate::domain::Announcement;
+    let url = serve(vec![
+        ("200 OK\r\nContent-Length: 1", vec![2]),
+        ("200 OK\r\nContent-Length: 1", vec![1]),
+        ("200 OK\r\nContent-Length: 1", vec![2]),
+    ]);
+    let mut app = App::<MockDataSource>::new();
+    app.set_view(View::Announcements);
+    app.set_announcements(vec![Announcement {
+        id: "notice".into(),
+        course_id: "course".into(),
+        title: "讲义".into(),
+        time: None,
+        body: vec![],
+        attachments: ["first.pdf", "second.pdf"]
+            .map(|name| Attachment {
+                name: name.to_owned(),
+                url: format!("{url}/{name}"),
+            })
+            .to_vec(),
+    }]);
+    let dir = tempfile::tempdir()?;
+    let mut source = RealDataSource::new(None, false);
+    source.client = Some(Client::builder().build().await?);
+    for (action, expected) in [
+        (app.download_attachment(1), 1),
+        (app.activate_button(UiButton::DownloadAllAttachments), 2),
+    ] {
+        let AppAction::RunTask(mut req) = action else {
+            panic!("no download action")
+        };
+        req.params
+            .push(("outdir".into(), dir.path().display().to_string()));
+        let (tx, _) = futures_channel::mpsc::unbounded();
+        let result = source.run_task(req, tx, Arc::default()).await?;
+        assert_eq!(result.status, TaskStatus::Done);
+        assert_eq!(result.completed, expected);
+        assert_eq!(dir.path().read_dir()?.count(), expected as usize);
+        assert_eq!(std::fs::read(dir.path().join("second.pdf"))?, [2]);
+    }
+    assert_eq!(std::fs::read(dir.path().join("first.pdf"))?, [1]);
+    Ok(())
+}
+
+#[compio::test]
 async fn direct_and_redirected_files_survive_an_invalid_middle_attachment() -> Result<()> {
     let url = serve(vec![
         (
@@ -127,7 +175,7 @@ async fn truncated_or_cancelled_downloads_leave_no_partial_files() -> Result<()>
     let cancel = AtomicBool::new(false);
     for cancelled in [false, true] {
         let response = client.course_attachment_response(&url).await?;
-        let error = save_response(response, dir.path(), "file.pdf", &cancel, |_| {
+        let error = save_response(response, dir.path(), "file.pdf", &cancel, |_, _, _| {
             cancel.store(true, Ordering::Relaxed);
         })
         .await
@@ -135,5 +183,37 @@ async fn truncated_or_cancelled_downloads_leave_no_partial_files() -> Result<()>
         assert_eq!(error.is::<crate::service::Cancelled>(), cancelled);
         assert_eq!(dir.path().read_dir()?.count(), 0);
     }
+    Ok(())
+}
+
+#[compio::test]
+async fn file_transfer_reports_bytes_separately_from_the_batch() -> Result<()> {
+    use futures_util::StreamExt;
+    let url = serve(vec![("200 OK\r\nContent-Length: 65536", vec![5; 65536])]);
+    let client = Client::builder().build().await?;
+    let response = client.course_attachment_response(&url).await?;
+    let dir = tempfile::tempdir()?;
+    let (tx, mut rx) = futures_channel::mpsc::unbounded();
+    save_response(
+        response,
+        dir.path(),
+        "示例.pdf",
+        &AtomicBool::new(false),
+        file_report(&tx, "f1", 1, Some(3), 1),
+    )
+    .await?;
+    drop(tx);
+    let mut last = None;
+    while let Some(TaskEvent::Progress(sample)) = rx.next().await {
+        last = Some(sample);
+    }
+    let last = last.unwrap();
+    assert_eq!((last.completed, last.total), (1, Some(3)));
+    let bytes = last.transfer.unwrap();
+    assert_eq!(
+        (bytes.part, bytes.done, bytes.total),
+        (1, 65536, Some(65536))
+    );
+    assert_eq!(std::fs::read(dir.path().join("示例.pdf"))?, vec![5; 65536]);
     Ok(())
 }

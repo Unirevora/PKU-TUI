@@ -54,11 +54,24 @@ pub(super) fn snapshot(
     message: Option<String>,
 ) -> TaskProgress {
     TaskProgress {
+        transfer: None,
         id: id.to_owned(),
         status,
         completed,
         total,
         message,
+    }
+}
+
+impl TaskProgress {
+    fn measured(mut self, unit: crate::domain::TransferUnit) -> Self {
+        self.transfer = Some(crate::domain::TransferSample {
+            unit,
+            part: 0,
+            done: self.completed,
+            total: self.total,
+        });
+        self
     }
 }
 

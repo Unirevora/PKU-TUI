@@ -35,6 +35,38 @@ pub fn render<D: DataSource>(frame: &mut Frame, layout: &UiLayout, app: &App<D>,
     if layout.context.height == 0 {
         return;
     }
+    frame.render_widget(
+        ratatui::widgets::Block::default().style(theme.panel_style()),
+        layout.context,
+    );
+    if !layout.back.is_empty() {
+        frame.render_widget(
+            Paragraph::new(" ‹ Esc 返回").style(theme.accent_style()),
+            layout.back,
+        );
+        if layout.context.width >= 38 {
+            let count = app.visible_announcements().len();
+            let position = format!(
+                "阅读  ·  {} / {count}",
+                (app.selected_index() + 1).min(count)
+            );
+            frame.render_widget(
+                Paragraph::new(position)
+                    .style(theme.muted_style())
+                    .centered(),
+                layout.context,
+            );
+        }
+        return;
+    }
+    for (scope, label, r) in &layout.work_filters {
+        let style = if *scope == app.work_filter {
+            theme.title_style().add_modifier(Modifier::UNDERLINED)
+        } else {
+            theme.muted_style()
+        };
+        frame.render_widget(Paragraph::new(label.as_str()).style(style), *r);
+    }
     let title = context_title(app);
     if app.view() == View::TaGrading && app.picker_courses().is_empty() {
         frame.render_widget(
@@ -53,7 +85,7 @@ pub fn render<D: DataSource>(frame: &mut Frame, layout: &UiLayout, app: &App<D>,
             layout.course_dropdown
         };
         let suffix = if app.view() == View::CourseTable {
-            " ↺ "
+            "   "
         } else if app.course_dropdown_open() {
             " ▲ "
         } else {
@@ -71,9 +103,9 @@ pub fn render<D: DataSource>(frame: &mut Frame, layout: &UiLayout, app: &App<D>,
         frame.render_widget(Paragraph::new(label).style(style), rect);
         if !layout.context_shortcut.is_empty() {
             let label = if app.view() == View::CourseTable {
-                " 全部周次 "
+                " Home 重置"
             } else {
-                " 选择课程 "
+                " F2 "
             };
             frame.render_widget(
                 Paragraph::new(label).style(theme.muted_style()),
@@ -97,6 +129,12 @@ pub fn render<D: DataSource>(frame: &mut Frame, layout: &UiLayout, app: &App<D>,
         } else {
             theme.muted_style()
         };
-        frame.render_widget(Paragraph::new(label).centered().style(style), r);
+        let key = if r == layout.filter { "/" } else { "r" };
+        frame.render_widget(
+            Paragraph::new(format!("{key} {label}"))
+                .centered()
+                .style(style),
+            r,
+        );
     }
 }

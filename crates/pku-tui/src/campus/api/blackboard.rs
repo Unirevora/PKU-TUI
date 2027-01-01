@@ -361,7 +361,18 @@ impl Blackboard {
     }
 
     pub async fn download_attempt_file(&self, download_url: &str) -> anyhow::Result<bytes::Bytes> {
-        self.client.bb_download_attempt_file(download_url).await
+        Ok(self
+            .attempt_file_response(download_url)
+            .await?
+            .bytes()
+            .await?)
+    }
+
+    pub(crate) async fn attempt_file_response(
+        &self,
+        download_url: &str,
+    ) -> anyhow::Result<cyper::Response> {
+        self.client.bb_attempt_file_response(download_url).await
     }
 
     pub async fn load_reconcile_data(
@@ -1698,6 +1709,17 @@ impl CourseAssignmentHandle {
         &self,
         url: &url::Url,
     ) -> anyhow::Result<bytes::Bytes> {
+        Ok(self
+            .submission_attachment_response(url)
+            .await?
+            .bytes()
+            .await?)
+    }
+
+    pub(crate) async fn submission_attachment_response(
+        &self,
+        url: &url::Url,
+    ) -> anyhow::Result<cyper::Response> {
         let res = self.client.get_by_uri(url.as_str()).await?;
         anyhow::ensure!(
             res.status() == http::StatusCode::OK,
@@ -1709,7 +1731,7 @@ impl CourseAssignmentHandle {
                 .contains_key(http::header::CONTENT_DISPOSITION),
             "教学网未返回提交附件"
         );
-        Ok(res.bytes().await?)
+        Ok(res)
     }
 }
 

@@ -387,6 +387,7 @@ fn task_conflict(running: &TaskRequest, next: &TaskRequest) -> bool {
         (DownloadReplay, DownloadReplay) => running.target_id == next.target_id,
         (SubmitAssignment, SubmitAssignment)
         | (DownloadContent(_), DownloadContent(_))
+        | (DownloadAttachment, DownloadAttachment)
         | (TaUploadGrades, TaUploadGrades)
         | (TaDownloadGrades, TaDownloadGrades)
         | (DownloadSubmission, DownloadSubmission) => {
@@ -472,6 +473,7 @@ fn dispatch_action<D: DataSource + Clone + 'static>(
             app.upsert_task(TaskRecord {
                 request: request.clone(),
                 progress: TaskProgress {
+                    transfer: None,
                     id: request.id.clone(),
                     status: TaskStatus::Pending,
                     completed: 0,
@@ -539,18 +541,27 @@ async fn event_loop<D: DataSource + Clone + 'static>(
     // EventStream with a no-op waker can silently lose the next keypress.
     let mut input = EventStream::new().ready_chunks(INPUT_BATCH).fuse();
     let mut tick_at = Instant::now() + ANIMATION_INTERVAL;
+    let mut last_minute = chrono::Utc::now().timestamp().div_euclid(60);
     terminal.draw(|frame| ui::draw(frame, app))?;
     if login_pending {
         let _ = request_tx.unbounded_send(SourceRequest::Login(initial_otp.take()));
     }
 
     loop {
-        // Sleep until input or a worker reply. Only loading indicators and active
-        // task channels need a clock. Never poll crossterm synchronously alongside EventStream.
+        // Time-sensitive pages only wake at minute boundaries when idle.
+        // Never poll crossterm synchronously alongside EventStream.
         let animate = login_pending || !active.is_empty() || app.is_view_loading(app.view());
+        let clock_visible = matches!(
+            app.view(),
+            View::CourseTable | View::Assignments | View::Announcements
+        );
         let timer = async move {
             if animate {
                 compio::time::sleep(tick_at.saturating_duration_since(Instant::now())).await;
+            } else if clock_visible {
+                let millis = chrono::Utc::now().timestamp_millis().rem_euclid(60_000);
+                compio::time::sleep(std::time::Duration::from_millis((60_000 - millis) as u64))
+                    .await;
             } else {
                 std::future::pending::<()>().await;
             }
@@ -692,6 +703,7 @@ async fn event_loop<D: DataSource + Clone + 'static>(
             }
             if task.receiver.is_terminated() && !finished.contains(id) {
                 app.push_task_event(TaskEvent::Finished(TaskProgress {
+                    transfer: None,
                     id: id.clone(),
                     status: TaskStatus::Failed,
                     completed: 0,
@@ -741,6 +753,11 @@ async fn event_loop<D: DataSource + Clone + 'static>(
         }
 
         app.set_loading(login_pending || !active.is_empty());
+        if clock_visible {
+            let minute = chrono::Utc::now().timestamp().div_euclid(60);
+            dirty |= minute != last_minute;
+            last_minute = minute;
+        }
         if Instant::now() >= tick_at {
             tick_at = Instant::now() + ANIMATION_INTERVAL;
             if animate {

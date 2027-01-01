@@ -1,8 +1,16 @@
 use super::{App, StatusLevel, View};
 use crate::data::DataSource;
 use crate::domain::{
-    Attachment, CourseContentKind, TaskId, TaskKind, TaskProgress, TaskRequest, TaskStatus,
+    Attachment, ContentFile, CourseContentKind, TaskId, TaskKind, TaskProgress, TaskRequest,
+    TaskStatus,
 };
+
+struct AttachmentList<'a> {
+    id: &'a str,
+    course_id: &'a str,
+    title: &'a str,
+    files: &'a [Attachment],
+}
 
 impl<D: DataSource> App<D> {
     pub(super) fn upsert_progress(&mut self, progress: TaskProgress) {
@@ -19,6 +27,7 @@ impl<D: DataSource> App<D> {
             self.auto_enroll.attempts = progress.completed as u32;
             self.auto_enroll.message = progress.message.clone();
         }
+        self.update_meter(&progress);
         let message = progress.message.clone();
         let id = progress.id.clone();
         if let Some(existing) = self.tasks.iter_mut().find(|task| task.id == id) {
@@ -50,21 +59,33 @@ impl<D: DataSource> App<D> {
         }
     }
 
-    pub(super) fn selected_attachment(&self) -> Option<Attachment> {
-        match self.view {
-            View::Announcements => self
-                .visible_announcements()
-                .get(self.selected_index())
-                .and_then(|item| item.attachments.first())
-                .cloned(),
-            View::Assignments => self
-                .visible_assignments()
-                .get(self.selected_index())
-                .and_then(|item| item.attachments.first())
-                .cloned(),
-            View::Thesis => self.thesis.attachments.first().cloned(),
-            _ => None,
-        }
+    fn attachment_list(&self) -> Option<AttachmentList<'_>> {
+        let i = self.selected_index();
+        let (id, course_id, title, files) = match self.view {
+            View::Announcements => {
+                let row = self.visible_announcements().get(i)?;
+                (&row.id, &row.course_id, &row.title, &row.attachments)
+            }
+            View::Assignments => {
+                let row = self.visible_assignments().get(i)?;
+                (&row.id, &row.course_id, &row.title, &row.attachments)
+            }
+            View::CourseContent => {
+                let row = self.visible_contents().get(i)?;
+                (&row.id, &row.course_id, &row.title, &row.attachments)
+            }
+            _ => return None,
+        };
+        Some(AttachmentList {
+            id,
+            course_id,
+            title,
+            files,
+        })
+    }
+
+    pub(crate) fn attachments(&self) -> &[Attachment] {
+        self.attachment_list().map_or(&[], |list| list.files)
     }
 
     fn next_task_id(&mut self) -> TaskId {
@@ -148,31 +169,42 @@ impl<D: DataSource> App<D> {
         })
     }
 
-    pub(super) fn download_attachment_request(&mut self) -> Option<TaskRequest> {
-        let attachment = self.selected_attachment()?;
-        let course_id = match self.view {
-            View::Announcements => Some(
-                self.visible_announcements()
-                    .get(self.selected_index())?
-                    .course_id
-                    .clone(),
-            ),
-            View::Assignments => Some(
-                self.visible_assignments()
-                    .get(self.selected_index())?
-                    .course_id
-                    .clone(),
-            ),
-            _ => None,
+    pub(super) fn download_all_attachments_request(&mut self) -> Option<TaskRequest> {
+        let list = self
+            .attachment_list()
+            .filter(|list| !list.files.is_empty())?;
+        // Only a whole course-content download should update its list status.
+        let target = if self.view == View::CourseContent {
+            list.id.to_owned()
+        } else {
+            format!("{:?}:{}", self.view, list.id)
         };
+        let files = list
+            .files
+            .iter()
+            .cloned()
+            .map(ContentFile::Attachment)
+            .collect();
+        Some(self.make_request(
+            TaskKind::DownloadContent(files),
+            format!("下载全部附件：{}", list.title),
+            Some(list.course_id.to_owned()),
+            Some(target),
+            Vec::new(),
+        ))
+    }
+
+    pub(super) fn download_attachment_request(&mut self, index: usize) -> Option<TaskRequest> {
+        let list = self.attachment_list()?;
+        let attachment = list.files.get(index)?;
         Some(self.make_request(
             TaskKind::DownloadAttachment,
             format!("下载附件：{}", attachment.name),
-            course_id,
-            None,
+            Some(list.course_id.to_owned()),
+            Some(format!("{:?}:{}:{index}", self.view, list.id)),
             vec![
-                ("url".into(), attachment.url),
-                ("name".into(), attachment.name),
+                ("url".into(), attachment.url.clone()),
+                ("name".into(), attachment.name.clone()),
             ],
         ))
     }

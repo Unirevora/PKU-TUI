@@ -246,29 +246,43 @@ pub(super) async fn batch_download(
                 .get_attempt_file(&file_id, &attempt.id, course_id)
                 .await
                 .context("获取提交文件信息失败")?;
-            let data = blackboard
-                .download_attempt_file(&file.download_url)
+            let response = blackboard
+                .attempt_file_response(&file.download_url)
                 .await
                 .context("下载提交文件失败")?;
+            let report = super::content::file_report(
+                progress,
+                &request.id,
+                downloaded,
+                None,
+                (downloaded + skipped) as usize,
+            );
+            report(file.file_name.clone(), 0, response.content_length());
             check_cancel(cancel)?;
             compio::fs::create_dir_all(&dest_dir)
                 .await
                 .context("创建提交目录失败")?;
             let name = filename::sanitize(&file.file_name);
-            if filename::save_new(&dest_dir, &name, &data)?.is_some() {
+            if super::content::save_response(response, &dest_dir, &name, cancel, report)
+                .await?
+                .is_some()
+            {
                 downloaded += 1;
             } else {
                 skipped += 1;
             }
             emit(
                 progress,
-                TaskEvent::Progress(snapshot(
-                    &request.id,
-                    TaskStatus::Running,
-                    downloaded,
-                    None,
-                    Some(format!("已下载 {downloaded} 个文件，跳过 {skipped} 个")),
-                )),
+                TaskEvent::Progress(
+                    snapshot(
+                        &request.id,
+                        TaskStatus::Running,
+                        downloaded,
+                        None,
+                        Some(format!("已下载 {downloaded} 个文件，跳过 {skipped} 个")),
+                    )
+                    .measured(crate::domain::TransferUnit::Files),
+                ),
             );
             compio::time::sleep(Duration::from_secs(1)).await;
         }

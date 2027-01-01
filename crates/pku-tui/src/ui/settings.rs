@@ -130,7 +130,10 @@ impl Sheet {
         let (_, anchor) = self
             .rows(app.detail_scroll() as usize)
             .find(|(row, _)| *row == SettingsRow::Item(item))?;
-        let width = self.list.width.min(22);
+        let width = self
+            .list
+            .width
+            .min(if item == SettingsItem::Theme { 26 } else { 22 });
         let height = self.list.height.min(options.len() as u16 + 2);
         if width < 3 || height < 3 {
             return None;
@@ -394,10 +397,14 @@ fn render_menu<D: DataSource>(frame: &mut Frame, menu: Rect, app: &App<D>, theme
             theme.panel_style()
         };
         let mark = if i == current { "✓" } else { " " };
-        frame.render_widget(
-            Paragraph::new(format!(" {mark} {label}")).style(style),
-            rect,
-        );
+        let mut line = vec![Span::raw(format!(" {mark} {label}"))];
+        if item == SettingsItem::Theme && inner.width >= 21 {
+            let option = Theme::for_mode(crate::theme::ThemeMode::ALL[i]);
+            line.push(Span::raw("  "));
+            line.push(Span::styled(" ▌ ", option.base_style().fg(option.accent)));
+            line.push(Span::styled("文", option.selected_style()));
+        }
+        frame.render_widget(Paragraph::new(Line::from(line)).style(style), rect);
     }
 }
 

@@ -10,6 +10,7 @@ pub(super) fn pane(theme: &Theme) -> Block<'static> {
     Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(theme.border_style())
+        .style(theme.base_style())
 }
 
 pub fn help_lines<'a, D: DataSource>(app: &'a App<D>, theme: &Theme) -> Vec<Line<'a>> {
@@ -28,7 +29,9 @@ pub fn help_lines<'a, D: DataSource>(app: &'a App<D>, theme: &Theme) -> Vec<Line
         ("Enter / Esc", "展开详情、返回"),
         ("PgUp / PgDn", "翻动列表或已展开的详情"),
         ("/", "筛选当前列表，清空后回车恢复全部"),
-        ("2 → / 已评分", "在作业里查看已公布的成绩"),
+        ("作业 ← / →", "切换全部、待交、已评分，可叠加课程和关键词"),
+        ("公告 Enter", "居中阅读，↑↓ 滚动，j/k 换篇，Esc 返回"),
+        ("a / ↑↓ / Enter", "选择并下载单个附件，Esc 返回"),
         ("3 → d", "下载所选条目的全部文件，无文件时保存正文"),
         ("", "操作"),
         ("Space / s", "执行当前页的主要操作"),

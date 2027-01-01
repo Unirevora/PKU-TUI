@@ -413,10 +413,10 @@ impl LowLevelClient {
     }
 
     /// 下载提交文件（使用 inlineView 返回的 downloadUrl 的相对路径部分）
-    pub async fn bb_download_attempt_file(
+    pub async fn bb_attempt_file_response(
         &self,
         download_url: &str,
-    ) -> anyhow::Result<bytes::Bytes> {
+    ) -> anyhow::Result<cyper::Response> {
         let url = format!("https://course.pku.edu.cn{download_url}");
         let res = self.http_client.get(&url)?.send().await?;
 
@@ -426,7 +426,7 @@ impl LowLevelClient {
             res.status()
         );
 
-        Ok(res.bytes().await?)
+        Ok(res)
     }
 
     /// 获取 reconciliation 数据（评分复核信息）

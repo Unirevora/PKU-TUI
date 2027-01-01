@@ -179,8 +179,28 @@ pub enum TaskStatus {
     Cancelled,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TransferUnit {
+    Bytes,
+    Segments,
+    Merge,
+    Files,
+    Pages,
+}
+
+/// A single continuous transfer. A batch keeps its file count in TaskProgress.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferSample {
+    pub unit: TransferUnit,
+    pub part: usize,
+    pub done: u64,
+    pub total: Option<u64>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskProgress {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer: Option<TransferSample>,
     pub id: TaskId,
     pub status: TaskStatus,
     pub completed: u64,
@@ -375,4 +395,9 @@ pub struct SettingsState {
     pub ttshitu_enabled: bool,
     pub ttshitu_key: Option<String>,
     pub ffmpeg_path: Option<String>,
+}
+
+/// Academic dates and deadlines use Beijing time, regardless of the terminal's time zone.
+pub(crate) fn beijing_now() -> chrono::NaiveDateTime {
+    chrono::Utc::now().naive_utc() + chrono::Duration::hours(8)
 }

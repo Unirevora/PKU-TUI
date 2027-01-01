@@ -13,6 +13,7 @@ pub mod table;
 pub mod tabs;
 pub mod tasks;
 pub(crate) mod text;
+mod timetable;
 
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Frame;
@@ -150,11 +151,38 @@ pub fn handle_mouse<D: DataSource>(area: Rect, app: &mut App<D>, event: MouseEve
                     return AppAction::None;
                 }
             }
+            if layout::detail_at(&layout, x, y) && app.view_error(app.view()).is_none() {
+                let index = app.text_pane.borrow().download_at(x, y, app.attachments());
+                if let Some(index) = index {
+                    if app.attachment_cursor.is_some() {
+                        app.attachment_cursor = Some(index);
+                    }
+                    return app.download_attachment(index);
+                }
+                // Keep the document still while dragging across a focused file.
+                if app.attachment_cursor.is_some() && layout::button_at(&layout, x, y).is_none() {
+                    return AppAction::None;
+                }
+            }
+            app.attachment_cursor = None;
             if layout::contains(layout.palette_trigger, x, y) {
                 return app.open_palette();
             }
             if layout::contains(layout.tasks_trigger, x, y) {
                 return app.navigate(View::Tasks);
+            }
+            if layout::contains(layout.back, x, y) {
+                app.detail_open = false;
+                app.detail_scroll = 0;
+                return AppAction::None;
+            }
+            if let Some((scope, _, _)) = layout
+                .work_filters
+                .iter()
+                .find(|(_, _, r)| layout::contains(*r, x, y))
+            {
+                app.set_work_filter(*scope);
+                return AppAction::None;
             }
             if layout::contains(layout.refresh, x, y) {
                 return AppAction::Refresh;
@@ -207,8 +235,13 @@ pub fn handle_mouse<D: DataSource>(area: Rect, app: &mut App<D>, event: MouseEve
                 return AppAction::None;
             }
             if let Some(index) = layout::list_index_at(&layout, app, x, y) {
+                let preview = app.view() == View::Announcements
+                    && layout.detail.is_some()
+                    && app.selected_index() != index;
                 app.select_index(index);
-                app.open_detail();
+                if !preview {
+                    app.open_detail();
+                }
                 if app.view() == View::Courses
                     && let Some(course) = app.selected_course()
                 {
@@ -221,7 +254,10 @@ pub fn handle_mouse<D: DataSource>(area: Rect, app: &mut App<D>, event: MouseEve
                 return AppAction::None;
             }
             if layout::detail_at(&layout, x, y)
-                && !matches!(app.view(), View::Settings | View::CourseTable)
+                && !matches!(
+                    app.view(),
+                    View::Settings | View::CourseTable | View::Announcements
+                )
                 && !app.detail_open()
             {
                 app.open_detail();
@@ -344,7 +380,14 @@ fn handle_scroll<D: DataSource>(
         return AppAction::None;
     }
     if layout::detail_at(layout, x, y) {
-        if app.view() == View::Settings && app.view_error(app.view()).is_none() {
+        if let Some(index) = app.attachment_cursor {
+            let max = app.attachments().len().saturating_sub(1);
+            app.attachment_cursor = Some(
+                index
+                    .saturating_add_signed(delta.signum() as isize)
+                    .min(max),
+            );
+        } else if app.view() == View::Settings && app.view_error(app.view()).is_none() {
             let index = app
                 .selected_index()
                 .saturating_add_signed(delta.signum() as isize);

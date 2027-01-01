@@ -177,16 +177,28 @@ impl Palette {
             })
             .collect();
         if !search.is_empty() {
-            self.entries.sort_by_key(|entry| {
-                let candidate = entry.text.to_lowercase();
-                if candidate == full {
+            // Keep the highest-ranked match first, then keep each category contiguous.
+            let rank = |entry: &&Entry| {
+                let name = entry.text.to_lowercase();
+                if name == full {
                     0
-                } else if candidate.starts_with(&full) {
+                } else if name.starts_with(&full) {
                     1
                 } else {
                     2
                 }
-            });
+            };
+            let group = |entry: &&Entry| match entry.action {
+                Action::View(_) => 0,
+                Action::Command => 2,
+                _ => 1,
+            };
+            let mut best = [3; 3];
+            for entry in &self.entries {
+                best[group(entry)] = best[group(entry)].min(rank(entry));
+            }
+            self.entries
+                .sort_by_key(|entry| (best[group(entry)], group(entry), rank(entry)));
         }
     }
 

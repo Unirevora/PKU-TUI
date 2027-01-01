@@ -2,6 +2,7 @@ use super::layout;
 use crate::{
     app::{App, View},
     data::DataSource,
+    domain::Attachment,
     theme::Theme,
 };
 use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -9,10 +10,21 @@ use ratatui::{Frame, layout::Rect, style::Modifier, text::Line};
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
+struct FileLink {
+    name: Range<usize>,
+    url: Option<url::Url>,
+    button: Rect,
+}
+
+fn download_label(width: u16) -> &'static str {
+    if width >= 23 { " ↓ 下载 " } else { " ↓ " }
+}
+
 #[derive(Default)]
 pub(crate) struct TextPane {
     text: String,
     links: Vec<Range<usize>>,
+    files: Vec<FileLink>,
     rows: Vec<Range<usize>>,
     cells: Vec<Vec<Range<usize>>>,
     area: Rect,
@@ -26,11 +38,13 @@ fn wrapped_rows(text: &str, width: u16) -> Vec<Range<usize>> {
     let mut rows = Vec::new();
     let mut start = 0;
     let mut space = width;
+    let mut prev = None;
     for (i, grapheme) in text.grapheme_indices(true) {
         if grapheme.ends_with('\n') {
             rows.push(start..i);
             start = i + grapheme.len();
             space = width;
+            prev = None;
             continue;
         }
         let cells = layout::text_width(grapheme);
@@ -38,10 +52,18 @@ fn wrapped_rows(text: &str, width: u16) -> Vec<Range<usize>> {
             continue;
         }
         if space < cells {
-            rows.push(start..i);
-            start = i;
-            space = width;
+            // Keep a closing mark with its preceding character and an opening mark with the next.
+            let split = prev.filter(|&(pos, n, opening)| {
+                pos > start
+                    && n + cells <= width
+                    && (opening || "，。；：、！？」』）》】".contains(grapheme))
+            });
+            let (at, used, _) = split.unwrap_or((i, 0, false));
+            rows.push(start..at);
+            start = at;
+            space = width - used;
         }
+        prev = Some((i, cells, "「『（《【".contains(grapheme)));
         space -= cells;
     }
     rows.push(start..text.len());
@@ -80,10 +102,11 @@ impl TextPane {
         &mut self,
         frame: &mut Frame,
         lines: &[Line<'_>],
+        (attachments, cursor): (&[Attachment], Option<usize>),
         area: Rect,
         scroll: u16,
         theme: &Theme,
-    ) -> (usize, u16) {
+    ) -> (usize, u16, u16) {
         let mut text = String::new();
         let mut spans = Vec::new();
         for (i, line) in lines.iter().enumerate() {
@@ -95,6 +118,42 @@ impl TextPane {
                 spans.push((text.len(), line.style.patch(span.style)));
             }
         }
+        // Identical names can point to different files after a course or item change.
+        let file_count_changed = self.files.len() != attachments.len();
+        self.files.clear();
+        let mut body_end = text.len();
+        if !attachments.is_empty() {
+            text.push_str(&format!("\n\n附件  {}", attachments.len()));
+            body_end = text.len();
+            spans.push((body_end, theme.title_style()));
+            for (index, file) in attachments.iter().enumerate() {
+                text.push_str(if index == 0 { "\n" } else { "\n\n" });
+                // On narrow screens the suffix in the filename already gives the format.
+                if area.width >= 32 {
+                    let ext = file
+                        .name
+                        .rsplit_once('.')
+                        .map(|(_, ext)| ext)
+                        .filter(|s| {
+                            !s.is_empty()
+                                && s.len() <= 5
+                                && s.bytes().all(|c| c.is_ascii_alphanumeric())
+                        })
+                        .map(str::to_ascii_uppercase)
+                        .unwrap_or_else(|| "FILE".into());
+                    text.push_str(&format!("{ext:<5}  "));
+                    spans.push((text.len(), theme.muted_style()));
+                }
+                let start = text.len();
+                text.push_str(&file.name);
+                spans.push((text.len(), theme.accent_soft_style()));
+                self.files.push(FileLink {
+                    name: start..text.len(),
+                    url: web_url(&file.url),
+                    button: Rect::default(),
+                });
+            }
+        }
         let changed = text != self.text;
         if changed {
             self.selected = None;
@@ -102,8 +161,20 @@ impl TextPane {
             self.links = links(&text);
             self.text = text;
         }
-        if changed || self.area.width != area.width || self.rows.is_empty() {
-            self.rows = wrapped_rows(&self.text, area.width);
+        // Only file rows surrender a column to the download action. Keep the
+        // button and its shortcut out of the selectable document and URL ranges.
+        let button_width = layout::text_width(download_label(area.width));
+        if changed || file_count_changed || self.area.width != area.width || self.rows.is_empty() {
+            self.rows = wrapped_rows(&self.text[..body_end], area.width);
+            if !self.files.is_empty() {
+                let start = body_end + 1;
+                let width = area.width.saturating_sub(button_width + 1).max(1);
+                self.rows.extend(
+                    wrapped_rows(&self.text[start..], width)
+                        .into_iter()
+                        .map(|r| r.start + start..r.end + start),
+                );
+            }
         }
         self.area = area;
         // Byte offsets keep soft wraps out of copied text and map both cells of a wide glyph.
@@ -111,11 +182,24 @@ impl TextPane {
         let max = count
             .saturating_sub(area.height as usize)
             .min(u16::MAX as usize) as u16;
+        // Keep the original reading offset intact when temporarily focusing an
+        // attachment. If its name wraps, fit the entire name whenever possible.
+        let active_name = cursor
+            .and_then(|i| self.files.get(i))
+            .map(|file| &file.name);
+        let mut offset = scroll.min(max) as usize;
+        if let Some(name) = active_name {
+            let first = self.rows.partition_point(|row| row.end < name.start);
+            let last = self.rows.partition_point(|row| row.end < name.end);
+            let earliest = (last + 1).saturating_sub(area.height as usize).min(first);
+            offset = offset.clamp(earliest, first).min(max as usize);
+        }
+        let visible = offset..offset + area.height as usize;
         self.cells.clear();
         for (y, row) in self
             .rows
             .iter()
-            .skip(scroll.min(max) as usize)
+            .skip(visible.start)
             .take(area.height as usize)
             .enumerate()
         {
@@ -130,10 +214,16 @@ impl TextPane {
                 let mut style = theme
                     .foreground_style()
                     .patch(spans[spans.partition_point(|(end, _)| *end <= i)].1);
-                if self.link_at(i).is_some() {
+                if self
+                    .file_at(i)
+                    .map_or_else(|| self.link_at(i).is_some(), Option::is_some)
+                {
                     style = style
                         .patch(theme.accent_style())
                         .add_modifier(Modifier::UNDERLINED);
+                }
+                if active_name.is_some_and(|name| name.contains(&i)) {
+                    style = style.patch(theme.selected_style());
                 }
                 if self.selected.as_ref().is_some_and(|r| r.contains(&i)) {
                     style = style.add_modifier(Modifier::REVERSED);
@@ -148,7 +238,72 @@ impl TextPane {
             }
             self.cells.push(cells);
         }
-        (count, max)
+        if !self.files.is_empty() && area.width > button_width {
+            self.render_file_buttons(frame, cursor, visible, body_end, theme);
+        }
+        (count, max, offset as u16)
+    }
+
+    fn render_file_buttons(
+        &mut self,
+        frame: &mut Frame,
+        cursor: Option<usize>,
+        visible: Range<usize>,
+        heading_end: usize,
+        theme: &Theme,
+    ) {
+        let area = self.area;
+        let header = self.rows.partition_point(|row| row.end < heading_end);
+        if visible.contains(&header) {
+            let hint = if cursor.is_some() {
+                "↑↓ 切换"
+            } else {
+                "a 选择"
+            };
+            let x = layout::text_width(&self.text[self.rows[header].clone()]) + 3;
+            if x + layout::text_width(hint) <= area.width {
+                frame.buffer_mut().set_string(
+                    area.x + x,
+                    area.y + (header - visible.start) as u16,
+                    hint,
+                    theme.muted_style(),
+                );
+            }
+        }
+        let label = download_label(area.width);
+        let width = layout::text_width(label);
+        for (index, file) in self.files.iter_mut().enumerate() {
+            let row = self.rows.partition_point(|row| row.end < file.name.start);
+            if !visible.contains(&row) {
+                continue;
+            }
+            let y = area.y + (row - visible.start) as u16;
+            file.button = Rect::new(area.right() - width, y, width, 1);
+            let style = if cursor == Some(index) {
+                theme.active_tab_style()
+            } else {
+                theme.button_style()
+            };
+            frame
+                .buffer_mut()
+                .set_string(file.button.x, y, label, style);
+        }
+    }
+
+    pub(super) fn has_visible_files(&self) -> bool {
+        self.files.iter().any(|file| !file.button.is_empty())
+    }
+
+    pub(super) fn download_at(&self, x: u16, y: u16, attachments: &[Attachment]) -> Option<usize> {
+        let (index, link) = self
+            .files
+            .iter()
+            .enumerate()
+            .find(|(_, file)| layout::contains(file.button, x, y))?;
+        // A refresh or key event may have replaced this row since the last paint.
+        let file = attachments.get(index)?;
+        (self.text[link.name.clone()] == file.name && link.url == web_url(&file.url))
+            .then_some(index)
     }
 
     fn hit(&self, x: u16, y: u16, clamp: bool) -> Option<Range<usize>> {
@@ -175,7 +330,16 @@ impl TextPane {
             .get(self.links.partition_point(|r| r.end <= pos))
             .filter(|r| r.contains(&pos))
     }
+    fn file_at(&self, pos: usize) -> Option<&Option<url::Url>> {
+        self.files
+            .get(self.files.partition_point(|file| file.name.end <= pos))
+            .filter(|file| file.name.contains(&pos))
+            .map(|file| &file.url)
+    }
     fn url_at(&self, pos: usize) -> Option<url::Url> {
+        if let Some(url) = self.file_at(pos) {
+            return url.clone();
+        }
         self.link_at(pos)
             .and_then(|r| web_url(&self.text[r.clone()]))
     }
@@ -293,6 +457,66 @@ mod tests {
     }
 
     #[test]
+    fn chinese_punctuation_stays_with_its_neighbour() {
+        for (text, expected) in [
+            ("山水，湖光", vec!["山", "水，", "湖光"]),
+            ("看「燕园」", vec!["看", "「燕", "园」"]),
+        ] {
+            assert_eq!(
+                wrapped_rows(text, 4)
+                    .iter()
+                    .map(|r| &text[r.clone()])
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn named_attachment_keeps_its_link_on_wrap_and_reloads_when_only_the_url_changes() {
+        let mut pane = TextPane::default();
+        let theme = crate::theme::Theme::dark();
+        let mut terminal = Terminal::new(TestBackend::new(14, 7)).unwrap();
+        for target in [
+            "https://example.org/a",
+            "https://example.org/b",
+            "javascript:alert(1)",
+        ] {
+            let file = Attachment {
+                name: "期末考试说明.pdf".into(),
+                url: target.into(),
+            };
+            terminal
+                .draw(|f| {
+                    pane.render(
+                        f,
+                        &[Line::from("正文")],
+                        (&[file], None),
+                        f.area(),
+                        0,
+                        &theme,
+                    );
+                })
+                .unwrap();
+            assert!(!pane.text.contains(target));
+            assert_eq!(
+                pane.url_at(pane.hit(7, 3, false).unwrap().start),
+                web_url(target)
+            );
+            assert_eq!(
+                pane.url_at(pane.hit(1, 4, false).unwrap().start),
+                web_url(target)
+            );
+            assert_eq!(
+                pane.url_at(pane.hit(0, 3, false).unwrap().start),
+                web_url(target)
+            );
+            assert!(pane.hit(12, 3, false).is_none());
+            assert!(!pane.text.contains('↓'));
+        }
+    }
+
+    #[test]
     fn wrapped_link_maps_every_cell_and_copy_keeps_original_lines() {
         let app = App::<MockDataSource>::new();
         let mut terminal = Terminal::new(TestBackend::new(14, 6)).unwrap();
@@ -303,7 +527,14 @@ mod tests {
         let mut draw = |offset, pane: &mut TextPane| {
             terminal
                 .draw(|f| {
-                    pane.render(f, &lines, Rect::new(0, 0, 14, 3), offset, &app.theme());
+                    pane.render(
+                        f,
+                        &lines,
+                        (&[], None),
+                        Rect::new(0, 0, 14, 3),
+                        offset,
+                        &app.theme(),
+                    );
                 })
                 .unwrap();
             assert!(

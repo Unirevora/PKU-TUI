@@ -286,11 +286,9 @@ impl<D: DataSource> App<D> {
             return Some(UiButton::RetryView);
         }
         match self.view {
-            View::Announcements => self
-                .visible_announcements()
-                .get(self.selected_index())
-                .and_then(|item| item.attachments.first())
-                .map(|_| UiButton::DownloadAttachment),
+            View::Announcements => {
+                (!self.attachments().is_empty()).then_some(UiButton::DownloadAllAttachments)
+            }
             View::Assignments => self
                 .visible_assignments()
                 .get(self.selected_index())
@@ -308,8 +306,10 @@ impl<D: DataSource> App<D> {
                     .and_then(|content| {
                         if content.kind == CourseContentKind::Video && content.url.is_some() {
                             Some(UiButton::DownloadReplay)
-                        } else if content.file_count() > 0 {
+                        } else if content.kind == CourseContentKind::File {
                             Some(UiButton::DownloadContent)
+                        } else if !content.attachments.is_empty() {
+                            Some(UiButton::DownloadAllAttachments)
                         } else {
                             content.has_text().then_some(UiButton::SaveContentText)
                         }
@@ -433,8 +433,8 @@ impl<D: DataSource> App<D> {
                 let request = self.download_content_request();
                 self.run_or_status(request, "这条内容没有可保存的文件或正文")
             }
-            UiButton::DownloadAttachment => {
-                let request = self.download_attachment_request();
+            UiButton::DownloadAllAttachments => {
+                let request = self.download_all_attachments_request();
                 self.run_or_status(request, "没有可下载的附件")
             }
             UiButton::SubmitAssignment => {
@@ -563,6 +563,11 @@ impl<D: DataSource> App<D> {
                 AppAction::None
             }
         }
+    }
+
+    pub(crate) fn download_attachment(&mut self, index: usize) -> AppAction {
+        let request = self.download_attachment_request(index);
+        self.run_or_status(request, "附件已变更，请重新选择")
     }
 
     fn run_or_status(&mut self, request: Option<TaskRequest>, missing_message: &str) -> AppAction {

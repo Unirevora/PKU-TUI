@@ -141,7 +141,7 @@ pub async fn download(
     sp.set_message("正在查找回放…");
     let transfer = Transfer {
         cancel: &AtomicBool::new(false),
-        report: &|_, _, message| sp.set_message(message),
+        report: &|_, _, message, _| sp.set_message(message),
     };
     let result = transfer.download(courses, &id, outdir, jobs).await;
     ctx.remove_spinner(sp);

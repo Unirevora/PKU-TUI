@@ -35,11 +35,7 @@ pub(super) fn render<D: DataSource>(frame: &mut Frame, area: Rect, app: &App<D>,
     match item {
         SettingsItem::ShowCourseTerm | SettingsItem::Theme => {
             let mode = if item == SettingsItem::Theme {
-                if option == 1 {
-                    ThemeMode::Light
-                } else {
-                    ThemeMode::Dark
-                }
+                ThemeMode::ALL[option]
             } else {
                 app.theme_mode()
             };
@@ -50,7 +46,7 @@ pub(super) fn render<D: DataSource>(frame: &mut Frame, area: Rect, app: &App<D>,
                 app.show_course_term()
             };
             lines.push(heading(if item == SettingsItem::Theme {
-                if mode == ThemeMode::Light {
+                if mode.is_light() {
                     "浅色预览"
                 } else {
                     "深色预览"

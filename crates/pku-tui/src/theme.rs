@@ -6,20 +6,32 @@ pub enum ThemeMode {
     #[default]
     Dark,
     Light,
+    Ink,
+    Paper,
 }
 
 impl ThemeMode {
-    pub fn label(self) -> &'static str {
+    pub const ALL: [Self; 4] = [Self::Dark, Self::Light, Self::Ink, Self::Paper];
+
+    pub const fn label(self) -> &'static str {
         match self {
-            ThemeMode::Dark => "深色",
-            ThemeMode::Light => "浅色",
+            Self::Dark => "未名 · 湖蓝",
+            Self::Light => "燕园 · 朱墨",
+            Self::Ink => "墨夜 · 石墨",
+            Self::Paper => "素纸 · 青灰",
         }
     }
 
-    pub fn toggled(self) -> ThemeMode {
+    pub fn is_light(self) -> bool {
+        matches!(self, Self::Light | Self::Paper)
+    }
+
+    pub fn toggled(self) -> Self {
         match self {
-            ThemeMode::Dark => ThemeMode::Light,
-            ThemeMode::Light => ThemeMode::Dark,
+            Self::Dark => Self::Light,
+            Self::Light => Self::Dark,
+            Self::Ink => Self::Paper,
+            Self::Paper => Self::Ink,
         }
     }
 }
@@ -40,46 +52,72 @@ pub struct Theme {
     pub error: Color,
 }
 
+const fn rgb(c: u32) -> Color {
+    Color::Rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)
+}
+
 impl Theme {
     pub fn for_mode(mode: ThemeMode) -> Self {
-        match mode {
-            ThemeMode::Dark => Self::dark(),
-            ThemeMode::Light => Self::light(),
+        // Surface, toolbar, text, caption, rule, accent, secondary, selection,
+        // selected text, success, warning and error, in the same order for every theme.
+        let [
+            background,
+            panel,
+            foreground,
+            muted,
+            border,
+            accent,
+            accent_soft,
+            selection_bg,
+            selection_fg,
+            success,
+            warning,
+            error,
+        ] = match mode {
+            ThemeMode::Dark => [
+                0x0f1724, 0x172234, 0xe1e8f5, 0xa1b2cd, 0x465e80, 0x8ebdff, 0xb1c6f2, 0x243e65,
+                0xf7faff, 0x9dd99e, 0xffc17e, 0xff9b94,
+            ],
+            ThemeMode::Light => [
+                0xfcfbf7, 0xf4f2ec, 0x282724, 0x65635e, 0xd4cfc4, 0x943735, 0x74514a, 0xf1e3db,
+                0x3c211e, 0x356451, 0x964508, 0xb33e47,
+            ],
+            ThemeMode::Ink => [
+                0x161719, 0x202124, 0xe5e3de, 0xb2afa8, 0x484847, 0xe3c69a, 0xcbbfae, 0x3f3831,
+                0xfff7e8, 0xadc8ac, 0xf3b67e, 0xf19a99,
+            ],
+            ThemeMode::Paper => [
+                0xfafafa, 0xeff2f4, 0x222933, 0x596575, 0xc4cdd4, 0x34566d, 0x415f71, 0xdce6eb,
+                0x1d3442, 0x396650, 0x914d15, 0xa23f4c,
+            ],
+        }
+        .map(rgb);
+        Self {
+            background,
+            panel,
+            foreground,
+            muted,
+            border,
+            accent,
+            accent_soft,
+            selection_bg,
+            selection_fg,
+            success,
+            warning,
+            error,
         }
     }
 
     pub fn dark() -> Self {
-        Self {
-            background: Color::Rgb(15, 23, 36),
-            panel: Color::Rgb(23, 34, 52),
-            foreground: Color::Rgb(225, 232, 245),
-            muted: Color::Rgb(161, 178, 205),
-            border: Color::Rgb(70, 94, 128),
-            accent: Color::Rgb(142, 189, 255),
-            accent_soft: Color::Rgb(177, 198, 242),
-            selection_bg: Color::Rgb(36, 62, 101),
-            selection_fg: Color::Rgb(247, 250, 255),
-            success: Color::Rgb(157, 217, 158),
-            warning: Color::Rgb(255, 193, 126),
-            error: Color::Rgb(255, 155, 148),
-        }
+        Self::for_mode(ThemeMode::Dark)
+    }
+    #[cfg(test)]
+    pub fn light() -> Self {
+        Self::for_mode(ThemeMode::Light)
     }
 
-    pub fn light() -> Self {
-        Self {
-            background: Color::Rgb(246, 248, 252),
-            panel: Color::Rgb(255, 255, 255),
-            foreground: Color::Rgb(32, 47, 73),
-            muted: Color::Rgb(82, 101, 133),
-            border: Color::Rgb(168, 186, 215),
-            accent: Color::Rgb(33, 82, 165),
-            accent_soft: Color::Rgb(65, 87, 145),
-            selection_bg: Color::Rgb(219, 233, 255),
-            selection_fg: Color::Rgb(21, 53, 106),
-            success: Color::Rgb(43, 104, 56),
-            warning: Color::Rgb(156, 75, 14),
-            error: Color::Rgb(170, 61, 64),
-        }
+    pub fn heading_style(&self) -> Style {
+        self.foreground_style().add_modifier(Modifier::BOLD)
     }
 
     pub fn base_style(&self) -> Style {
@@ -100,6 +138,10 @@ impl Theme {
         Style::default()
             .fg(self.accent)
             .add_modifier(Modifier::BOLD)
+    }
+
+    pub fn progress_tip(&self, fraction: f32) -> Style {
+        Style::default().fg(blend_rgb(self.border, self.accent, fraction))
     }
 
     pub fn border_style(&self) -> Style {
@@ -141,25 +183,11 @@ impl Theme {
     }
 
     pub fn course_color(&self, seed: &str) -> Color {
-        const DARK_PALETTE: [Color; 8] = [
-            Color::Rgb(133, 180, 251),
-            Color::Rgb(152, 204, 131),
-            Color::Rgb(225, 190, 115),
-            Color::Rgb(205, 140, 225),
-            Color::Rgb(163, 180, 240),
-            Color::Rgb(235, 135, 145),
-            Color::Rgb(225, 160, 105),
-            Color::Rgb(165, 150, 235),
+        const DARK_PALETTE: [u32; 8] = [
+            0xa1c4ce, 0xb6c9a8, 0xddc39f, 0xc6b5ce, 0xa8b8d4, 0xdeb0ab, 0xd2b59c, 0x9dc9ba,
         ];
-        const LIGHT_PALETTE: [Color; 8] = [
-            Color::Rgb(35, 100, 180),
-            Color::Rgb(55, 113, 50),
-            Color::Rgb(145, 100, 10),
-            Color::Rgb(120, 65, 155),
-            Color::Rgb(64, 83, 153),
-            Color::Rgb(170, 60, 70),
-            Color::Rgb(170, 90, 30),
-            Color::Rgb(85, 70, 170),
+        const LIGHT_PALETTE: [u32; 8] = [
+            0x365c6b, 0x4a6343, 0x775729, 0x66526d, 0x425779, 0x794846, 0x754f37, 0x365f58,
         ];
         let mut hash = 1469598103934665603u64;
         for byte in seed.as_bytes() {
@@ -168,18 +196,18 @@ impl Theme {
         }
         let light = matches!(self.background, Color::Rgb(r, g, b) if u32::from(r) + u32::from(g) + u32::from(b) > 500);
         let palette = if light { &LIGHT_PALETTE } else { &DARK_PALETTE };
-        palette[(hash as usize) % palette.len()]
+        rgb(palette[(hash as usize) % palette.len()])
     }
 
     pub fn course_block_style(&self, seed: &str, selected: bool) -> Style {
         let color = self.course_color(seed);
-        let alpha = if selected { 0.34 } else { 0.12 };
+        let alpha = if selected { 0.30 } else { 0.17 };
         let background = blend_rgb(self.panel, color, alpha);
         let foreground = if selected { self.selection_fg } else { color };
         let modifier = if selected {
             Modifier::BOLD | Modifier::UNDERLINED
         } else {
-            Modifier::BOLD
+            Modifier::empty()
         };
         Style::default()
             .fg(foreground)
@@ -252,7 +280,7 @@ mod tests {
 
     #[test]
     fn selection_is_bold_with_subtle_background() {
-        for theme in [Theme::dark(), Theme::light()] {
+        for theme in ThemeMode::ALL.map(Theme::for_mode) {
             let style = theme.selected_style();
             assert_eq!(style.bg, Some(theme.selection_bg));
             assert_eq!(style.fg, Some(theme.selection_fg));
@@ -267,23 +295,64 @@ mod tests {
     }
 
     #[test]
-    fn accent_and_selection_stay_in_the_blue_palette() {
-        for theme in [Theme::dark(), Theme::light()] {
-            for color in [theme.accent, theme.accent_soft, theme.selection_bg] {
-                let Color::Rgb(red, green, blue) = color else {
-                    panic!("expected RGB");
-                };
+    fn four_themes_keep_legible_text_and_distinct_accents() {
+        fn luminance(c: Color) -> f64 {
+            let Color::Rgb(r, g, b) = c else {
+                panic!("expected RGB")
+            };
+            let linear = |x: u8| {
+                let v = f64::from(x) / 255.;
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+        }
+        for mode in ThemeMode::ALL {
+            let t = Theme::for_mode(mode);
+            for (fg, bg) in [
+                (t.foreground, t.background),
+                (t.muted, t.panel),
+                (t.accent, t.background),
+                (t.selection_fg, t.selection_bg),
+                (t.warning, t.selection_bg),
+                (t.success, t.selection_bg),
+            ] {
+                let (a, b) = (luminance(fg), luminance(bg));
                 assert!(
-                    red < green && green < blue && blue - green >= 16,
-                    "{color:?}"
+                    (a.max(b) + 0.05) / (a.min(b) + 0.05) >= 4.5,
+                    "{mode:?} {fg:?} on {bg:?}"
                 );
             }
+            for c in 'A'..='H' {
+                let block = t.course_block_style(&c.to_string(), false);
+                let (a, b) = (luminance(block.fg.unwrap()), luminance(block.bg.unwrap()));
+                assert!(
+                    (a.max(b) + 0.05) / (a.min(b) + 0.05) >= 4.5,
+                    "{mode:?} {block:?}"
+                );
+            }
+            assert_eq!(mode.toggled().toggled(), mode);
+            assert_ne!(mode.toggled().is_light(), mode.is_light());
+            let doc = toml::to_string(&crate::preferences::Preferences {
+                theme: mode,
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!(
+                toml::from_str::<crate::preferences::Preferences>(&doc)
+                    .unwrap()
+                    .theme,
+                mode
+            );
         }
     }
 
     #[test]
     fn error_color_is_muted_not_pure_red() {
-        for theme in [Theme::dark(), Theme::light()] {
+        for theme in ThemeMode::ALL.map(Theme::for_mode) {
             assert_ne!(theme.error, Color::Red);
             assert_ne!(theme.error, Color::LightRed);
             if let Color::Rgb(red, green, blue) = theme.error {
@@ -297,7 +366,7 @@ mod tests {
 
     #[test]
     fn course_block_colors_are_stable_and_tinted() {
-        for theme in [Theme::dark(), Theme::light()] {
+        for theme in ThemeMode::ALL.map(Theme::for_mode) {
             let seed = "数据结构:1:1:2";
             let color = theme.course_color(seed);
             assert_eq!(color, theme.course_color(seed));

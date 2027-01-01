@@ -105,6 +105,7 @@ fn sample_task(id: &str, status: TaskStatus) -> TaskRecord {
             params: Vec::new(),
         },
         progress: TaskProgress {
+            transfer: None,
             id: id.into(),
             status,
             completed: 50,
@@ -116,16 +117,16 @@ fn sample_task(id: &str, status: TaskStatus) -> TaskRecord {
 }
 
 #[compio::test]
-async fn feed_titles_are_centered_and_actions_use_the_row_course() {
+async fn feed_titles_are_left_aligned_and_actions_use_the_row_course() {
     let mut app = App::<MockDataSource>::new();
     app.load_all(&MockDataSource::new()).await.unwrap();
     for width in [30, 45, 62, 80, 121] {
         let layout = ui::layout::compute(area(width, 24), &app);
         let rect = layout.course_dropdown;
-        assert_eq!(rect.x, (width - 8) / 2);
+        assert_eq!(rect.x, if width >= 32 { 5 } else { 1 });
         let buffer = render_buffer(&app, width, 24);
         assert_eq!(buffer[(rect.x, rect.y)].symbol(), "全");
-        let row = render_row(&app, width, 24, layout.main.y as usize + 1).replace(' ', "");
+        let row = render_row(&app, width, 24, layout.main.y as usize + 2).replace(' ', "");
         assert!(row.contains("操作系统"), "{row}");
     }
     let attachment = app
@@ -135,7 +136,7 @@ async fn feed_titles_are_centered_and_actions_use_the_row_course() {
         .unwrap();
     app.announcements[0].attachments.push(attachment);
     assert_eq!(
-        app.download_attachment_request()
+        app.download_all_attachments_request()
             .unwrap()
             .course_id
             .as_deref(),
@@ -152,6 +153,16 @@ async fn feed_titles_are_centered_and_actions_use_the_row_course() {
         app.visible_assignments().get(0).unwrap().course_id,
         "course-2"
     );
+    // The deadline sort moved the selected assignment. Submission follows its identity.
+    assert_eq!(app.selected_index(), 1);
+    assert_eq!(
+        app.submit_assignment_request()
+            .unwrap()
+            .course_id
+            .as_deref(),
+        Some("course-1")
+    );
+    app.select_index(0);
     assert_eq!(
         app.submit_assignment_request()
             .unwrap()
@@ -305,7 +316,7 @@ async fn course_dropdown_selects_without_course_page() {
     app.set_view(View::CourseContent);
     let screen = render_to_string(&app, 120, 24);
     assert!(screen.contains("▼"));
-    assert!(screen.contains("课程："));
+    assert_eq!(screen.matches("数据结构与算法").count(), 2);
     app.open_course_dropdown();
     assert!(app.course_dropdown_open());
     app.move_course_dropdown(1);
@@ -572,7 +583,7 @@ fn label_only_tabs_keep_their_keyboard_and_mouse_targets() {
 async fn rounded_panes_survive_focus_resize_and_theme_changes() {
     let mut app = App::<MockDataSource>::new();
     app.load_all(&MockDataSource::new()).await.unwrap();
-    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+    for mode in ThemeMode::ALL {
         app.set_theme_mode(mode);
         for view in [
             View::Announcements,
@@ -588,19 +599,17 @@ async fn rounded_panes_survive_focus_resize_and_theme_changes() {
                     app.detail_open = focus_detail;
                     let layout = ui::layout::compute(area(width, 22), &app);
                     let buf = render_buffer(&app, width, 22);
-                    for pane in [layout.list, layout.detail].into_iter().flatten() {
-                        let right = pane.right() - 1;
-                        let bottom = pane.bottom() - 1;
-                        for (x, y, glyph) in [
-                            (pane.x, pane.y, "╭"),
-                            (right, pane.y, "╮"),
-                            (pane.x, bottom, "╰"),
-                            (right, bottom, "╯"),
-                            (pane.x, pane.y + 1, "│"),
-                            (pane.x + 1, bottom, "─"),
-                        ] {
-                            assert_eq!(buf[(x, y)].symbol(), glyph, "{view:?} {width} ({x},{y})");
-                        }
+                    for pane in layout.list.into_iter().chain(layout.detail) {
+                        let (x, y) = (pane.right() - 1, pane.bottom() - 1);
+                        assert_eq!(buf[(pane.x, pane.y)].symbol(), "╭", "{view:?} {width}");
+                        assert_eq!(buf[(x, pane.y)].symbol(), "╮", "{view:?} {width}");
+                        assert_eq!(buf[(pane.x, y)].symbol(), "╰", "{view:?} {width}");
+                        assert_eq!(buf[(x, y)].symbol(), "╯", "{view:?} {width}");
+                        assert_eq!(buf[(pane.x, pane.y + 1)].symbol(), "│", "{view:?} {width}");
+                    }
+                    if view == View::Announcements && focus_detail {
+                        assert!(layout.list.is_none());
+                        assert!(layout.detail.is_some());
                     }
                 }
             }
@@ -833,6 +842,150 @@ async fn thesis_search_input_and_download() {
 }
 
 #[compio::test]
+async fn attachment_rows_and_batch_buttons_target_the_displayed_files() {
+    use crate::domain::ContentFile;
+    let mut app = App::<MockDataSource>::new();
+    app.load_all(&MockDataSource::new()).await.unwrap();
+    app.announcements[0].attachments = app.assignments[0].attachments.clone();
+    for (view, filter, course) in [
+        (View::Announcements, "实验环境说明", "course-2"),
+        (View::Assignments, "线性表实验", "course-1"),
+        (View::CourseContent, "课后练习.docx", "course-1"),
+    ] {
+        app.set_view(view);
+        app.set_filter(filter);
+        let files = app.attachments().to_vec();
+        assert_eq!(files.len(), 2);
+        let rect = area(104, 25);
+        let layout = ui::layout::compute(rect, &app);
+        let detail = layout.detail.unwrap();
+        let frame = render_buffer(&app, rect.width, rect.height);
+        let arrows = (detail.y..detail.bottom())
+            .flat_map(|y| (detail.x..detail.right()).map(move |x| (x, y)))
+            .filter(|&pos| frame[pos].symbol() == "↓")
+            .collect::<Vec<_>>();
+        assert_eq!(arrows.len(), files.len());
+        assert_eq!(arrows[0].0, arrows[1].0);
+        let mut targets = Vec::new();
+        for (&(x, y), file) in arrows.iter().zip(&files) {
+            let AppAction::RunTask(request) = ui::handle_mouse(rect, &mut app, click(x + 2, y))
+            else {
+                panic!("missing individual download for {view:?}")
+            };
+            assert_eq!(request.kind, TaskKind::DownloadAttachment);
+            assert_eq!(request.course_id.as_deref(), Some(course));
+            assert_eq!(
+                request.params,
+                [
+                    ("url".into(), file.url.clone()),
+                    ("name".into(), file.name.clone())
+                ]
+            );
+            targets.push(request.target_id);
+        }
+        assert_ne!(targets[0], targets[1]);
+        let (_, button) = layout
+            .buttons
+            .iter()
+            .find(|(b, _)| *b == UiButton::DownloadAllAttachments)
+            .unwrap();
+        for action in [
+            ui::handle_mouse(rect, &mut app, click(button.x, button.y)),
+            app.handle_key(press(KeyCode::Char('d'))),
+        ] {
+            let AppAction::RunTask(request) = action else {
+                panic!("missing batch download")
+            };
+            assert_eq!(request.course_id.as_deref(), Some(course));
+            assert_eq!(
+                request.kind,
+                TaskKind::DownloadContent(
+                    files.iter().cloned().map(ContentFile::Attachment).collect()
+                )
+            );
+        }
+    }
+}
+
+#[compio::test]
+async fn keyboard_attachments_scroll_into_view_and_restore_the_reading_position() {
+    use crate::domain::Attachment;
+    let mut app = App::<MockDataSource>::new();
+    app.load_all(&MockDataSource::new()).await.unwrap();
+    app.announcements[0].body = vec!["长公告".into(); 50];
+    app.announcements[0].attachments = (0..12)
+        .map(|i| Attachment {
+            name: "第一单元期末实验报告模板.docx".into(),
+            url: format!("https://example.org/{i}"),
+        })
+        .collect();
+    app.open_detail();
+    app.detail_scroll = 4;
+    let rect = area(30, 15);
+    let initial = render_buffer(&app, rect.width, rect.height);
+    app.handle_key(press(KeyCode::Char('a')));
+    app.handle_key(press(KeyCode::Up));
+    assert_eq!(app.attachment_cursor, Some(11));
+    let text = render_to_string(&app, rect.width, rect.height);
+    assert!(
+        text.contains(".docx") && text.contains("Enter下载") && text.contains("Esc返回"),
+        "{text}"
+    );
+    let AppAction::RunTask(expected) = app.handle_key(press(KeyCode::Enter)) else {
+        panic!("no download")
+    };
+    assert!(
+        expected
+            .params
+            .contains(&("url".into(), "https://example.org/11".into()))
+    );
+    let frame = render_buffer(&app, rect.width, rect.height);
+    let (x, y) = (0..rect.height)
+        .flat_map(|y| (0..rect.width).map(move |x| (x, y)))
+        .find(|&pos| frame[pos].symbol() == "↓" && frame[pos].bg == app.theme().accent)
+        .unwrap();
+    let AppAction::RunTask(clicked) = ui::handle_mouse(rect, &mut app, click(x, y)) else {
+        panic!("missing button")
+    };
+    assert_eq!(clicked.params, expected.params);
+    app.handle_key(press(KeyCode::Esc));
+    assert_eq!(app.attachment_cursor, None);
+    assert_eq!(render_buffer(&app, rect.width, rect.height), initial);
+    assert_eq!(app.detail_scroll(), 4);
+    app.handle_key(press(KeyCode::Char('a')));
+    app.handle_key(press(KeyCode::Up));
+    render_buffer(&app, rect.width, rect.height);
+    let mut updated = app.announcements.clone();
+    updated[0].attachments[11].url.push_str("-changed");
+    app.set_announcements(updated);
+    assert_eq!(app.attachment_cursor, None);
+    assert_eq!(
+        ui::handle_mouse(rect, &mut app, click(x, y)),
+        AppAction::None
+    );
+}
+
+#[compio::test]
+async fn submitted_work_has_both_download_buttons_even_at_thirty_columns() {
+    let mut app = App::<MockDataSource>::new();
+    app.load_all(&MockDataSource::new()).await.unwrap();
+    app.set_view(View::Assignments);
+    app.assignments[0].submitted = true;
+    app.open_detail();
+    for width in [30, 31, 32, 42, 70, 120] {
+        let text = render_to_string(&app, width, 25);
+        assert!(
+            text.contains("下载本人提交") && text.contains("下载全部附件"),
+            "{text}"
+        );
+    }
+    app.set_filter("没有结果");
+    app.handle_key(press(KeyCode::Char('a')));
+    assert_eq!(app.attachment_cursor, None);
+    assert_eq!(app.handle_key(press(KeyCode::Char('d'))), AppAction::None);
+}
+
+#[compio::test]
 async fn content_download_targets_the_filtered_row_with_every_file() {
     use crate::domain::{ContentFile, CourseContentKind};
     let mut app = App::<MockDataSource>::new();
@@ -844,7 +997,7 @@ async fn content_download_targets_the_filtered_row_with_every_file() {
     assert_eq!(item.file_count(), 2);
     for width in [32, 80, 120] {
         let screen = render_to_string(&app, width, 26);
-        assert!(screen.contains("d下载内容"), "{screen}");
+        assert!(screen.contains("d下载全部附件"), "{screen}");
         assert!(screen.contains("2个文件"), "{screen}");
     }
     app.open_detail();
@@ -853,7 +1006,7 @@ async fn content_download_targets_the_filtered_row_with_every_file() {
     let (_, button) = layout
         .buttons
         .iter()
-        .find(|(button, _)| *button == UiButton::DownloadContent)
+        .find(|(button, _)| *button == UiButton::DownloadAllAttachments)
         .unwrap();
     let click_action = ui::handle_mouse(rect, &mut app, click(button.x, button.y));
     for action in [
@@ -979,22 +1132,25 @@ async fn grades_are_highlighted_in_both_themes_and_filter_without_changing_submi
             .as_deref(),
         Some("asg-2")
     );
-    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+    for mode in ThemeMode::ALL {
         app.set_theme_mode(mode);
         let text = render_to_string(&app, 108, 24);
-        assert!(text.contains("成绩：已评分·92/100"), "{text}");
-        assert!(text.contains("状态：已提交"));
+        assert!(text.contains("已评分·92/100"), "{text}");
+        assert!(text.contains("·已提交"));
         let buf = render_buffer(&app, 108, 24);
         let highlights = buf
             .content
             .iter()
-            .filter(|cell| {
-                cell.symbol() == "评"
-                    && cell.fg == app.theme().success
-                    && cell.modifier.contains(Modifier::BOLD)
-            })
-            .count();
-        assert_eq!(highlights, 2);
+            .filter(|cell| cell.symbol() == "评" && cell.fg == app.theme().success)
+            .collect::<Vec<_>>();
+        assert_eq!(highlights.len(), 2);
+        assert_eq!(
+            highlights
+                .iter()
+                .filter(|c| c.modifier.contains(Modifier::BOLD))
+                .count(),
+            1
+        );
         assert!(render_to_string(&app, 26, 20).contains("已评分92"));
     }
     app.set_filter("92");
@@ -1621,4 +1777,172 @@ fn palette_clicks_block_background_and_fit_small_windows() {
     let tasks = ui::layout::compute(rect, &app).tasks_trigger;
     ui::handle_mouse(rect, &mut app, click(tasks.x, tasks.y));
     assert_eq!(app.view(), View::Tasks);
+}
+
+#[compio::test]
+async fn assignment_filter_counts_dividers_and_action_buttons_share_the_hit_layout() {
+    let mut app = App::<MockDataSource>::new();
+    app.load_all(&MockDataSource::new()).await.unwrap();
+    app.set_view(View::Assignments);
+    let area = area(116, 25);
+    let layout = ui::layout::compute(area, &app);
+    assert_eq!(app.work_counts(), [3, 1, 1]);
+    let inner = ui::layout::block_inner(layout.list.unwrap());
+    let divider = inner.y + ui::layout::work_divider(&layout).unwrap();
+    assert_eq!(
+        ui::layout::list_index_at(&layout, &app, inner.x, divider),
+        None
+    );
+    assert_eq!(
+        ui::layout::list_index_at(&layout, &app, inner.x, divider + 1),
+        Some(1)
+    );
+    let text = render_to_string(&app, 116, 25);
+    assert!(text.contains("Space提交作业") && text.contains("d下载全部附件"));
+    assert!(text.contains("PDFlab1.pdf") && !text.contains("https://course.pku.edu.cn"));
+    assert_eq!(layout.buttons.len(), 2);
+    for (button, bounds) in &layout.buttons {
+        assert_eq!(
+            ui::layout::button_at(&layout, bounds.right() - 1, bounds.y),
+            Some(*button)
+        );
+    }
+    let graded = layout.work_filters[2].2;
+    ui::handle_mouse(area, &mut app, click(graded.x, graded.y));
+    assert_eq!(app.work_filter, WorkFilter::Graded);
+    assert_eq!(app.visible_assignments().len(), 1);
+    assert_eq!(app.primary_button(), Some(UiButton::DownloadSubmission));
+    app.handle_key(press(KeyCode::Left));
+    assert_eq!(app.work_filter, WorkFilter::Pending);
+    assert_eq!(app.primary_button(), Some(UiButton::SubmitAssignment));
+    assert!(render_to_string(&app, 30, 22).contains("←待交→"));
+    app.set_filter("进程");
+    assert!(app.visible_assignments().is_empty());
+    app.handle_key(press(KeyCode::Left));
+    assert_eq!(app.visible_assignments().len(), 1);
+    assert_eq!(app.filter(), "进程");
+}
+
+#[compio::test]
+async fn reading_mode_centers_scrolls_and_returns_to_the_same_item() {
+    let mut app = App::<MockDataSource>::new();
+    app.load_all(&MockDataSource::new()).await.unwrap();
+    app.announcements[0].body = vec!["这是公告正文，包含一段连续的中文。".repeat(160)];
+    for width in [36, 80, 160] {
+        let rect = area(width, 20);
+        app.select_index(0);
+        app.handle_key(press(KeyCode::Enter));
+        ui::sync_list_viewport(&mut app, rect);
+        let layout = ui::layout::compute(rect, &app);
+        assert!(layout.list.is_none());
+        let inner = ui::layout::detail_inner(layout.detail.unwrap(), &app);
+        assert_eq!(inner.width, 84.min(width - 2));
+        assert_eq!(inner.x, (width - inner.width) / 2);
+        let buf = render_buffer(&app, width, 20);
+        if width == 160 {
+            assert_eq!(buf[(40, inner.y)].symbol(), "实");
+            assert_eq!(buf[(39, inner.y)].symbol(), " ");
+        }
+        assert!(render_to_string(&app, width, 20).contains("Esc返回"));
+        app.handle_key(press(KeyCode::Down));
+        assert_eq!(app.detail_scroll(), 1);
+        app.handle_key(press(KeyCode::PageDown));
+        assert!(app.detail_scroll() > 1);
+        app.handle_key(press(KeyCode::Char('j')));
+        assert_eq!((app.selected_index(), app.detail_scroll()), (1, 0));
+        if width == 80 {
+            ui::handle_mouse(rect, &mut app, click(layout.back.x, layout.back.y));
+        } else {
+            app.handle_key(press(KeyCode::Esc));
+        }
+        assert!(!app.detail_open());
+        assert_eq!(app.selected_index(), 1);
+        assert!(ui::layout::compute(rect, &app).list.is_some());
+    }
+}
+
+#[test]
+fn completed_tasks_release_one_line_and_keep_the_next_stop_target() {
+    let mut app = App::<MockDataSource>::new();
+    let mut first = sample_task("a", TaskStatus::Running);
+    app.set_tasks(vec![first.clone(), sample_task("b", TaskStatus::Running)]);
+    let rect = area(108, 20);
+    app.set_view(View::Downloads);
+    let before = ui::layout::compute(rect, &app);
+    first.progress.status = TaskStatus::Done;
+    app.push_task_event(TaskEvent::Finished(first.progress));
+    let after = ui::layout::compute(rect, &app);
+    assert_eq!(after.task_rows[0].rect.height, 1);
+    assert!(after.task_rows[0].stop.is_none());
+    let stop = after.task_rows[1].stop.unwrap();
+    assert_eq!(stop.y + 1, before.task_rows[1].stop.unwrap().y);
+    assert_eq!(
+        ui::task_stop_hit_test(rect, &app, stop.x, stop.y),
+        Some("b".into())
+    );
+    app.set_view(View::Tasks);
+    let layout = ui::layout::compute(rect, &app);
+    let second = layout.task_list[1].rect;
+    assert_eq!(layout.task_list[0].rect.bottom(), second.y);
+    for y in second.y..second.bottom() {
+        assert_eq!(
+            ui::layout::list_index_at(&layout, &app, second.x, y),
+            Some(1)
+        );
+    }
+    app.set_tasks(
+        (0..40)
+            .map(|i| {
+                sample_task(
+                    &i.to_string(),
+                    if i % 4 == 0 {
+                        TaskStatus::Running
+                    } else {
+                        TaskStatus::Done
+                    },
+                )
+            })
+            .collect(),
+    );
+    for i in [0, 11, 31, 39, 0] {
+        app.select_index(i);
+        ui::sync_list_viewport(&mut app, rect);
+        assert!(
+            ui::layout::compute(rect, &app)
+                .task_list
+                .iter()
+                .any(|r| r.index == i)
+        );
+    }
+}
+
+#[test]
+fn palette_sections_are_visible_and_not_selectable() {
+    let mut app = App::<MockDataSource>::new();
+    app.open_palette();
+    let text = render_to_string(&app, 110, 24);
+    assert!(
+        text.contains("页面跳转") && text.contains("常用操作"),
+        "{text}"
+    );
+    assert_eq!(text.contains("原生命令"), cfg!(feature = "real"));
+    let row = |label: &str| {
+        (0..24)
+            .find(|y| {
+                render_row(&app, 110, 24, *y)
+                    .replace(' ', "")
+                    .contains(label)
+            })
+            .unwrap() as u16
+    };
+    let header = row("常用操作");
+    let jump = row("作业与成绩");
+    let shortcut = render_row(&app, 110, 24, jump as usize).replace(' ', "");
+    assert!(shortcut.contains("als2"), "{shortcut}");
+    let rect = area(110, 24);
+    ui::handle_mouse(rect, &mut app, click(24, header));
+    assert_eq!(app.palette.as_ref().unwrap().index, 0);
+    ui::handle_mouse(rect, &mut app, click(24, jump));
+    assert!(app.palette.is_none());
+    assert_eq!(app.view(), View::Assignments);
 }

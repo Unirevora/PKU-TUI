@@ -112,6 +112,7 @@ impl<D: DataSource> App<D> {
             self.assignments_scope
                 .as_ref()
                 .is_none_or(|id| id == &item.course_id)
+                && self.work_filter.includes(item)
                 && (!graded_only || item.grade.is_some())
         };
         self.filtered_by(
@@ -137,7 +138,10 @@ impl<D: DataSource> App<D> {
                         .unwrap_or_default()
                 )
             },
-            if self.assignments_scope.is_some() || graded_only {
+            if self.assignments_scope.is_some()
+                || graded_only
+                || self.work_filter != super::WorkFilter::All
+            {
                 Some(&include)
             } else {
                 None
@@ -181,7 +185,7 @@ impl<D: DataSource> App<D> {
             .table
             .iter()
             .flat_map(|entry| week_ranges(entry.weeks.as_deref()))
-            .map(|(_, end)| end)
+            .map(|(_, end, _)| end)
             .max()
             .unwrap_or(0);
         self.table_week = if delta == 0 {
@@ -193,11 +197,8 @@ impl<D: DataSource> App<D> {
     }
 
     pub(crate) fn visible_table(&self) -> Rows<'_, CourseTableEntry> {
-        let include = |entry: &CourseTableEntry| {
-            let mut ranges = week_ranges(entry.weeks.as_deref()).peekable();
-            ranges.peek().is_none()
-                || ranges.any(|(start, end)| (start..=end).contains(&self.table_week))
-        };
+        let include =
+            |entry: &CourseTableEntry| runs_in_week(entry.weeks.as_deref(), self.table_week);
         self.filtered_by(
             View::CourseTable,
             &self.table,
@@ -316,17 +317,35 @@ impl<D: DataSource> App<D> {
     }
 }
 
-fn week_ranges(weeks: Option<&str>) -> impl Iterator<Item = (u8, u8)> + '_ {
+pub(crate) fn runs_in_week(weeks: Option<&str>, week: u8) -> bool {
+    let mut ranges = week_ranges(weeks).peekable();
+    ranges.peek().is_none()
+        || ranges.any(|(start, end, parity)| {
+            (start..=end).contains(&week) && parity.is_none_or(|n| week % 2 == n)
+        })
+}
+
+fn week_ranges(weeks: Option<&str>) -> impl Iterator<Item = (u8, u8, Option<u8>)> + '_ {
     weeks
         .unwrap_or_default()
         .split([',', '，', '、'])
         .filter_map(|part| {
-            let token = part.trim().trim_start_matches('第').trim_end_matches('周');
+            let parity = if part.contains('单') {
+                Some(1)
+            } else if part.contains('双') {
+                Some(0)
+            } else {
+                None
+            };
+            let token = part
+                .trim()
+                .trim_start_matches('第')
+                .trim_end_matches(['周', '单', '双', '(', ')', '（', '）', ' ']);
             let (a, b) = token
                 .split_once(['-', '~', '至', '–', '－'])
                 .unwrap_or((token, token));
             let start = a.trim().parse().ok()?;
             let end = b.trim().parse().ok()?;
-            (start > 0 && start <= end).then_some((start, end))
+            (start > 0 && start <= end).then_some((start, end, parity))
         })
 }

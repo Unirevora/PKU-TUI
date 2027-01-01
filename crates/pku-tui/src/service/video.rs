@@ -15,7 +15,7 @@ use futures_channel::mpsc::UnboundedSender;
 use futures_util::{StreamExt, TryStreamExt, stream};
 
 use super::{RealDataSource, cache, check_cancel, emit, jobs, outdir, param, snapshot};
-use crate::domain::{Replay, TaskEvent, TaskProgress, TaskRequest, TaskStatus};
+use crate::domain::{Replay, TaskEvent, TaskProgress, TaskRequest, TaskStatus, TransferUnit};
 
 static FFMPEG_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
 
@@ -208,16 +208,19 @@ pub(super) async fn download_replay(
 
     let transfer = Transfer {
         cancel,
-        report: &|completed, total, message| {
+        report: &|completed, total, message, unit| {
             emit(
                 progress,
-                TaskEvent::Progress(snapshot(
-                    &request.id,
-                    TaskStatus::Running,
-                    completed,
-                    total,
-                    Some(message),
-                )),
+                TaskEvent::Progress(
+                    snapshot(
+                        &request.id,
+                        TaskStatus::Running,
+                        completed,
+                        total,
+                        Some(message),
+                    )
+                    .measured(unit),
+                ),
             );
         },
     };
@@ -237,7 +240,7 @@ pub(super) async fn download_replay(
 /// Only progress presentation and the source of cancellation differ.
 pub(crate) struct Transfer<'a> {
     pub cancel: &'a AtomicBool,
-    pub report: &'a dyn Fn(u64, Option<u64>, String),
+    pub report: &'a dyn Fn(u64, Option<u64>, String, TransferUnit),
 }
 
 fn staging_file(dir: &Path, suffix: &str) -> Result<tempfile::TempPath> {
@@ -311,12 +314,24 @@ impl Transfer<'_> {
         let mut file = Cursor::new(file);
         let mut stream = response.bytes_stream();
         let mut downloaded = 0_u64;
+        let mut last = std::time::Instant::now();
+        (self.report)(0, expected, "正在下载 MP4".into(), TransferUnit::Bytes);
         while let Some(chunk) = stream.next().await {
             check_cancel(self.cancel)?;
             let chunk = chunk.context("读取 MP4 数据失败")?;
             downloaded += chunk.len() as u64;
             compio::buf::buf_try!(@try file.write_all(chunk).await);
-            (self.report)(downloaded, expected, format!("已下载 {downloaded} 字节"));
+            if last.elapsed() >= std::time::Duration::from_millis(100)
+                || Some(downloaded) == expected
+            {
+                last = std::time::Instant::now();
+                (self.report)(
+                    downloaded,
+                    expected,
+                    format!("已下载 {:.1} MiB", downloaded as f64 / 1048576.0),
+                    TransferUnit::Bytes,
+                );
+            }
         }
         anyhow::ensure!(downloaded > 0, "MP4 响应为空");
         if let Some(expected) = expected {
@@ -336,7 +351,12 @@ impl Transfer<'_> {
     ) -> Result<Vec<PathBuf>> {
         let total = video.len_segments();
         anyhow::ensure!(total > 0, "回放没有可下载的分片");
-        (self.report)(0, Some(total as u64), format!("共 {total} 个分片"));
+        (self.report)(
+            0,
+            Some(total as u64),
+            format!("共 {total} 个分片"),
+            TransferUnit::Segments,
+        );
 
         let mut key = None;
         let mut segments = Vec::with_capacity(total);
@@ -374,7 +394,12 @@ impl Transfer<'_> {
                         tmp.persist(&path).context("发布分片失败")?;
                     }
                     let done = counter.fetch_add(1, Ordering::Relaxed) + 1;
-                    (self.report)(done, Some(total as u64), format!("分片 {done}/{total}"));
+                    (self.report)(
+                        done,
+                        Some(total as u64),
+                        format!("分片 {done}/{total}"),
+                        TransferUnit::Segments,
+                    );
                     anyhow::Ok((index, path))
                 }
             })
@@ -408,6 +433,7 @@ impl Transfer<'_> {
                 (index + 1) as u64,
                 Some(paths.len() as u64),
                 format!("合并 {}/{}", index + 1, paths.len()),
+                TransferUnit::Merge,
             );
         }
         Ok(())

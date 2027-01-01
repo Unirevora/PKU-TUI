@@ -48,7 +48,30 @@ impl<D: DataSource> App<D> {
                 _ => AppAction::None,
             };
         }
+        if let Some(index) = self.attachment_cursor {
+            let count = self.attachments().len();
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('a' | 'A') => {
+                    self.attachment_cursor = None;
+                    return AppAction::None;
+                }
+                KeyCode::Up | KeyCode::Down | KeyCode::Char('j' | 'k') if count > 0 => {
+                    let down = matches!(key.code, KeyCode::Down | KeyCode::Char('j'));
+                    let step = if down { 1 } else { count - 1 };
+                    self.attachment_cursor = Some((index + step) % count);
+                    return AppAction::None;
+                }
+                KeyCode::Enter => return self.download_attachment(index),
+                _ => self.attachment_cursor = None,
+            }
+        }
         match key.code {
+            KeyCode::Char('a' | 'A')
+                if self.view_error(self.view).is_none() && !self.attachments().is_empty() =>
+            {
+                self.attachment_cursor = Some(0);
+                AppAction::None
+            }
             KeyCode::Char(':') => self.open_palette(),
             KeyCode::Enter if self.view_error(self.view).is_some() => {
                 self.activate_button(UiButton::RetryView)
@@ -80,6 +103,24 @@ impl<D: DataSource> App<D> {
                     KeyCode::Right => 1,
                     _ => 0,
                 });
+                AppAction::None
+            }
+            KeyCode::Left | KeyCode::Right if self.view == View::Assignments => {
+                let choices = super::WorkFilter::ALL;
+                let step = if key.code == KeyCode::Right {
+                    1
+                } else {
+                    choices.len() - 1
+                };
+                let current = choices
+                    .iter()
+                    .position(|c| *c == self.work_filter)
+                    .unwrap_or(0);
+                self.set_work_filter(choices[(current + step) % choices.len()]);
+                AppAction::None
+            }
+            KeyCode::Up | KeyCode::Down if self.view == View::Announcements && self.detail_open => {
+                self.scroll_detail(if key.code == KeyCode::Down { 1 } else { -1 });
                 AppAction::None
             }
             KeyCode::F(2) => {
@@ -177,10 +218,10 @@ impl<D: DataSource> App<D> {
                 let button = match self.view {
                     View::TaGrading => UiButton::TaDownloadGrades,
                     View::Thesis => UiButton::ThesisDownload,
-                    View::Assignments if self.selected_attachment().is_none() => {
+                    View::Assignments if self.attachments().is_empty() => {
                         UiButton::DownloadSubmission
                     }
-                    View::Announcements | View::Assignments => UiButton::DownloadAttachment,
+                    View::Announcements | View::Assignments => UiButton::DownloadAllAttachments,
                     View::CourseContent | View::Downloads => match self.primary_button() {
                         Some(button) => button,
                         None if self.view == View::CourseContent
@@ -238,6 +279,7 @@ impl<D: DataSource> App<D> {
         }
         if self.detail_open {
             self.detail_open = false;
+            self.detail_scroll = 0;
             return AppAction::None;
         }
         if let Some(previous) = self.view_history.pop() {

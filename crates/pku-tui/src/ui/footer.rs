@@ -34,6 +34,7 @@ pub(super) fn place_actions<D: DataSource>(layout: &mut UiLayout, app: &App<D>) 
         layout.tasks_trigger = Rect::new(footer.right() - width, footer.y + 1, width, 1);
     }
     if footer.width >= 22
+        && (app.attachment_cursor.is_none() || footer.width >= 40)
         && !app.is_filter_editing()
         && !app.input_open()
         && !app.otp_modal_open()
@@ -71,6 +72,8 @@ fn hints<'a, D: DataSource>(app: &App<D>, settings: Hints<'a>) -> Hints<'a> {
             ("Tab", "切页"),
             ("q", "退出"),
         ]
+    } else if app.attachment_cursor.is_some() {
+        &[("↑↓", "选择"), ("Enter", "下载"), ("Esc", "返回")]
     } else if app.view() == View::Settings {
         settings
     } else if app.view() == View::Help {
@@ -88,16 +91,18 @@ fn hints<'a, D: DataSource>(app: &App<D>, settings: Hints<'a>) -> Hints<'a> {
             ("/", "筛选"),
             ("r", "刷新"),
             ("Tab", "切页"),
-            ("t", "主题"),
             ("?", "帮助"),
             ("q", "退出"),
         ]
-    } else if app.detail_open()
-        && matches!(
-            app.view(),
-            View::Announcements | View::Assignments | View::CourseContent
-        )
-    {
+    } else if app.view() == View::Announcements && app.detail_open() {
+        &[
+            ("Esc", "返回"),
+            ("↑↓", "滚动"),
+            ("j/k", "换篇"),
+            ("Y", "复制正文"),
+            ("PgUp/Dn", "翻页"),
+        ]
+    } else if app.detail_open() && matches!(app.view(), View::Assignments | View::CourseContent) {
         &[
             ("Esc", "返回"),
             ("Y", "复制正文"),
@@ -114,6 +119,22 @@ fn hints<'a, D: DataSource>(app: &App<D>, settings: Hints<'a>) -> Hints<'a> {
             ("?", "帮助"),
             ("q", "退出"),
         ]
+    } else if app.view() == View::Assignments {
+        &[
+            ("↑↓", "选择"),
+            ("Enter", "详情"),
+            ("←→", "状态"),
+            ("/", "筛选"),
+            ("?", "帮助"),
+        ]
+    } else if app.view() == View::Announcements {
+        &[
+            ("↑↓", "选择"),
+            ("Enter", "阅读"),
+            ("/", "筛选"),
+            ("?", "帮助"),
+            ("q", "退出"),
+        ]
     } else {
         &[
             ("j/k", "选择"),
@@ -121,9 +142,6 @@ fn hints<'a, D: DataSource>(app: &App<D>, settings: Hints<'a>) -> Hints<'a> {
             ("/", "筛选"),
             ("?", "帮助"),
             ("q", "退出"),
-            ("Tab", "切页"),
-            ("r", "刷新"),
-            ("t", "主题"),
         ]
     }
 }
@@ -138,6 +156,8 @@ fn key_line<D: DataSource>(
     let mut spans = Vec::new();
     let mut remaining = width;
     let primary = if layout.modal.is_none()
+        && app.attachment_cursor.is_none()
+        && (!layout.button_keys || layout.buttons.is_empty())
         && !app.course_dropdown_open()
         && app.settings_dropdown_item().is_none()
         && app.view() != View::Settings
@@ -147,7 +167,7 @@ fn key_line<D: DataSource>(
             app.current_task()
                 .filter(|task| task.status.active())
                 .map(|_| ("x", "停止"))
-        } else if app.view() == View::CourseContent {
+        } else if matches!(app.view(), View::CourseContent | View::Announcements) {
             app.primary_button().map(|button| ("d", button.label()))
         } else {
             app.primary_button().map(|button| ("Space", button.label()))
@@ -160,18 +180,26 @@ fn key_line<D: DataSource>(
     } else {
         2
     };
+    let pick_file = (app.attachment_cursor.is_none()
+        && app.view_error(app.view()).is_none()
+        && layout.modal.is_none()
+        && !app.course_dropdown_open()
+        && !app.attachments().is_empty()
+        && !app.text_pane.borrow().has_visible_files())
+    .then_some(("a", "选附件"));
     for (key, label) in pairs
         .iter()
         .take(before_action)
         .copied()
         .chain(primary)
+        .chain(pick_file)
         .chain(pairs.iter().skip(before_action).copied())
     {
         let used = layout::text_width(key) + layout::text_width(label) + 3;
-        if used > remaining {
+        if used > remaining.saturating_add(1) {
             continue;
         }
-        remaining -= used;
+        remaining = remaining.saturating_sub(used);
         spans.push(Span::styled(format!(" {key} "), theme.title_style()));
         spans.push(Span::styled(label, theme.foreground_style()));
         spans.push(Span::raw(" "));
@@ -228,7 +256,7 @@ pub fn render<D: DataSource>(frame: &mut Frame, layout: &UiLayout, app: &App<D>,
         );
         if !layout.palette_trigger.is_empty() {
             frame.render_widget(
-                Paragraph::new(palette_label(area.width)).style(theme.button_style()),
+                Paragraph::new(palette_label(area.width)).style(theme.accent_soft_style()),
                 layout.palette_trigger,
             );
         }
@@ -278,8 +306,10 @@ pub fn render<D: DataSource>(frame: &mut Frame, layout: &UiLayout, app: &App<D>,
         )
     } else if let Some(status) = status.filter(|s| s.message != "登录成功") {
         (status.message.clone(), style)
+    } else if app.view() == View::Announcements && app.detail_open() {
+        ("Ctrl + 单击打开链接".into(), theme.muted_style())
     } else if app.view().has_course_picker() && !app.picker_courses().is_empty() {
-        ("F2 选择课程   [ ] 切换课程".into(), theme.muted_style())
+        ("［ ］切换课程".into(), theme.muted_style())
     } else {
         ("就绪".into(), theme.muted_style())
     };

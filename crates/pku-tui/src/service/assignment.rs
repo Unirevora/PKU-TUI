@@ -12,7 +12,7 @@ use futures_channel::mpsc::UnboundedSender;
 use futures_util::{StreamExt, stream};
 
 use super::{RealDataSource, check_cancel, confirmed, emit, outdir, required_param, snapshot};
-use crate::data::{AssignmentFeed, DataSource};
+use crate::data::AssignmentFeed;
 use crate::domain::{
     Assignment, Attachment, Grade, TaskEvent, TaskProgress, TaskRequest, TaskStatus,
 };
@@ -236,11 +236,12 @@ pub(super) async fn download_submission(
 ) -> Result<TaskProgress> {
     let course_id = request.course_id.as_ref().context("缺少 course_id")?;
     let assignment_id = request.target_id.as_ref().context("缺少作业 ID")?;
-    let files = source
-        .assignment_submission_files(course_id, assignment_id)
-        .await?;
+    let assignment = find_assignment(source, course_id, assignment_id).await?;
+    let files = assignment
+        .submission_attachments()
+        .await
+        .context("获取本人提交附件失败")?;
     anyhow::ensure!(!files.is_empty(), "没有本人提交文件");
-    let blackboard = source.blackboard.as_ref().context("尚未登录")?;
     let outdir = outdir(request);
     fs::create_dir_all(&outdir)
         .await
@@ -248,25 +249,36 @@ pub(super) async fn download_submission(
     let total = files.len() as u64;
     let mut completed = 0_u64;
 
-    for file in &files {
+    for (name, url) in &files {
         check_cancel(cancel)?;
-        let data = blackboard
-            .download_attempt_file(&file.url)
+        let response = assignment
+            .submission_attachment_response(url)
             .await
-            .with_context(|| format!("下载本人提交 {} 失败", file.name))?;
-        check_cancel(cancel)?;
-        filename::save_new(&outdir, &filename::sanitize(&file.name), &data)?;
+            .with_context(|| format!("下载本人提交 {name} 失败"))?;
+        let report = super::content::file_report(
+            progress,
+            &request.id,
+            completed,
+            Some(total),
+            completed as usize,
+        );
+        report(name.clone(), 0, response.content_length());
+        super::content::save_response(response, &outdir, &filename::sanitize(name), cancel, report)
+            .await?;
         compio::time::sleep(Duration::from_secs(1)).await;
         completed += 1;
         emit(
             progress,
-            TaskEvent::Progress(snapshot(
-                &request.id,
-                TaskStatus::Running,
-                completed,
-                Some(total),
-                Some(format!("提交文件 {completed}/{total}")),
-            )),
+            TaskEvent::Progress(
+                snapshot(
+                    &request.id,
+                    TaskStatus::Running,
+                    completed,
+                    Some(total),
+                    Some(format!("提交文件 {completed}/{total}")),
+                )
+                .measured(crate::domain::TransferUnit::Files),
+            ),
         );
     }
 

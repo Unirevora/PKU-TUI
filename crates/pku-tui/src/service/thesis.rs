@@ -149,13 +149,16 @@ pub(super) async fn download(
             };
             emit(
                 progress,
-                TaskEvent::Progress(snapshot(
-                    &request.id,
-                    TaskStatus::Running,
-                    done,
-                    Some(total),
-                    Some(message),
-                )),
+                TaskEvent::Progress(
+                    snapshot(
+                        &request.id,
+                        TaskStatus::Running,
+                        done,
+                        Some(total),
+                        Some(message),
+                    )
+                    .measured(crate::domain::TransferUnit::Pages),
+                ),
             );
         })
         .await?;

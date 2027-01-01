@@ -156,7 +156,7 @@ impl SettingsItem {
     pub fn hint(self) -> &'static str {
         match self {
             Self::ShowCourseTerm => "在课程名后显示学期。",
-            Self::Theme => "选择深色或浅色。正常模式下会记住这项偏好。",
+            Self::Theme => "方向键预览，Enter 应用。按 t 切换同组的深浅主题。",
             Self::SystemPath => "将程序所在目录加入 Windows 用户 PATH，重开终端后生效。",
             Self::Username => "下次登录教学网时使用这个学号。",
             Self::Password => "输入新密码以更新登录凭据。原密码不会显示。",
@@ -249,7 +249,13 @@ pub fn settings_dropdown_options(
     item: SettingsItem,
 ) -> Option<&'static [(&'static str, &'static str)]> {
     const SHOW_TERM: &[(&str, &str)] = &[("false", "隐藏"), ("true", "显示")];
-    const THEME: &[(&str, &str)] = &[("dark", "深色"), ("light", "浅色")];
+    use crate::theme::ThemeMode;
+    const THEME: &[(&str, &str)] = &[
+        ("dark", ThemeMode::Dark.label()),
+        ("light", ThemeMode::Light.label()),
+        ("ink", ThemeMode::Ink.label()),
+        ("paper", ThemeMode::Paper.label()),
+    ];
     const PATH: &[(&str, &str)] = &[("false", "关闭"), ("true", "开启")];
     const SECRET: &[(&str, &str)] = &[("keyring", "系统钥匙串"), ("plaintext", "明文配置文件")];
     match item {
@@ -282,7 +288,7 @@ pub enum UiButton {
     DownloadReplay,
     DownloadContent,
     SaveContentText,
-    DownloadAttachment,
+    DownloadAllAttachments,
     DownloadSubmission,
     SubmitAssignment,
     SelectCourse,
@@ -316,7 +322,7 @@ impl UiButton {
             UiButton::DownloadReplay => "下载回放",
             UiButton::DownloadContent => "下载内容",
             UiButton::SaveContentText => "保存正文",
-            UiButton::DownloadAttachment => "下载附件",
+            UiButton::DownloadAllAttachments => "下载全部附件",
             UiButton::DownloadSubmission => "下载本人提交",
             UiButton::SubmitAssignment => "提交作业",
             UiButton::SelectCourse => "选课",

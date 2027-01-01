@@ -91,8 +91,9 @@ fn split_class_info(class: &str) -> (Option<String>, Option<String>) {
     // A weekday such as 周一 does not specify which weeks this class runs.
     static WEEKS: LazyLock<Regex> = LazyLock::new(|| {
         let range = r"第?\s*[0-9]{1,2}(?:\s*[-~至–－]\s*[0-9]{1,2})?";
+        let suffix = r"(?:[单双]周|周(?:\s*(?:[（(][单双]周?[）)]|[单双]周))?)";
         Regex::new(&format!(
-            r"(?:^|[\s|：:])(?:周次\s*[:：]\s*)?(?<weeks>{range}(?:周?\s*[,，、]\s*{range})*\s*周)"
+            r"(?:^|[\s|：:])(?:周次\s*[:：]\s*)?(?<weeks>{range}(?:{suffix}?\s*[,，、]\s*{range})*\s*{suffix})"
         ))
         .expect("valid week expression")
     });
@@ -155,6 +156,20 @@ mod tests {
         );
         assert!(blocks(&vec![Value::Null; 256]).is_err());
         assert!(parse_course_table("{}").is_err());
+    }
+
+    #[test]
+    fn odd_even_week_markers_are_not_mistaken_for_the_room() {
+        for (class, first) in [
+            ("二教 201 1-16周（单）", 1),
+            ("二教 201 1-16双周", 2),
+            ("二教 201 1-16周 (双周)", 2),
+        ] {
+            let (room, weeks) = split_class_info(class);
+            assert_eq!(room.as_deref(), Some("二教 201"));
+            assert!(crate::app::runs_in_week(weeks.as_deref(), first));
+            assert!(!crate::app::runs_in_week(weeks.as_deref(), first + 1));
+        }
     }
 
     #[test]

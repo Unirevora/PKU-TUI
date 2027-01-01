@@ -75,7 +75,12 @@ impl<D: DataSource> App<D> {
     pub(crate) fn current_settings_option_index(&self, item: SettingsItem) -> usize {
         let selected = match item {
             SettingsItem::ShowCourseTerm => self.show_course_term,
-            SettingsItem::Theme => self.theme_mode == ThemeMode::Light,
+            SettingsItem::Theme => {
+                return ThemeMode::ALL
+                    .iter()
+                    .position(|mode| *mode == self.theme_mode)
+                    .unwrap_or(0);
+            }
             SettingsItem::SystemPath => self.system_path.enabled(),
             SettingsItem::SecretBackend => {
                 self.settings.secret_backend.as_deref() == Some("plaintext")
@@ -136,12 +141,7 @@ impl<D: DataSource> App<D> {
                 AppAction::None
             }
             SettingsItem::Theme => {
-                let mode = if value == "light" {
-                    ThemeMode::Light
-                } else {
-                    ThemeMode::Dark
-                };
-                self.set_theme_mode(mode);
+                self.set_theme_mode(ThemeMode::ALL[index]);
                 self.push_status(format!("主题：{label}"));
                 self.save_preferences();
                 AppAction::None

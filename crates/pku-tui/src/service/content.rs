@@ -100,19 +100,8 @@ pub(super) async fn download_content(
             ContentFile::Attachment(a) => &a.name,
             ContentFile::Text { name, .. } => name,
         };
-        let report = |text: String| {
-            emit(
-                progress,
-                TaskEvent::Progress(snapshot(
-                    &request.id,
-                    TaskStatus::Running,
-                    completed,
-                    Some(total),
-                    Some(format!("{}/{total} · {text}", index + 1)),
-                )),
-            );
-        };
-        report(label.to_owned());
+        let report = file_report(progress, &request.id, completed, Some(total), index);
+        report(label.to_owned(), 0, None);
         let result = download_one(source, request, file, &dir, cancel, report).await;
         message = match result {
             Ok(saved) => {
@@ -154,13 +143,37 @@ pub(super) async fn download_content(
     ))
 }
 
+/// Keep batch counters separate from the current file's byte count and rate.
+pub(super) fn file_report<'a>(
+    progress: &'a UnboundedSender<TaskEvent>,
+    id: &'a str,
+    completed: u64,
+    total: Option<u64>,
+    index: usize,
+) -> impl Fn(String, u64, Option<u64>) + 'a {
+    move |text, done, expected| {
+        let label = match total {
+            Some(n) if n > 1 => format!("{}/{n} · {text}", index + 1),
+            _ => text,
+        };
+        let mut state = snapshot(id, TaskStatus::Running, completed, total, Some(label));
+        state.transfer = Some(crate::domain::TransferSample {
+            unit: crate::domain::TransferUnit::Bytes,
+            part: index,
+            done,
+            total: expected,
+        });
+        emit(progress, TaskEvent::Progress(state));
+    }
+}
+
 async fn download_one(
     source: &RealDataSource,
     request: &TaskRequest,
     file: &ContentFile,
     dir: &Path,
     cancel: &AtomicBool,
-    report: impl Fn(String),
+    report: impl Fn(String, u64, Option<u64>),
 ) -> Result<String> {
     if let ContentFile::Text { name, body } = file {
         let name = filename::sanitize(name);
@@ -188,6 +201,7 @@ async fn download_one(
     };
     check_cancel(cancel)?;
     let name = filename::response_name(&response, label);
+    report(name.clone(), 0, response.content_length());
     let saved = save_response(response, dir, &name, cancel, report).await?;
     Ok(saved_message(saved, dir, &name))
 }
@@ -199,12 +213,12 @@ fn saved_message(saved: Option<PathBuf>, dir: &Path, name: &str) -> String {
     }
 }
 
-async fn save_response(
+pub(super) async fn save_response(
     response: cyper::Response,
     dir: &Path,
     name: &str,
     cancel: &AtomicBool,
-    report: impl Fn(String),
+    report: impl Fn(String, u64, Option<u64>),
 ) -> Result<Option<PathBuf>> {
     let expected = response.content_length();
     let partial = tempfile::Builder::new()
@@ -215,21 +229,15 @@ async fn save_response(
     let mut file = Cursor::new(compio::fs::File::create(&partial).await?);
     let mut stream = response.bytes_stream();
     let mut written = 0_u64;
-    let mut last = 0;
+    let mut last = std::time::Instant::now();
     while let Some(chunk) = stream.next().await {
         check_cancel(cancel)?;
         let chunk = chunk.context("读取课件失败")?;
         written += chunk.len() as u64;
         compio::buf::buf_try!(@try file.write_all(chunk).await);
-        if written - last >= 1024 * 1024 {
-            last = written;
-            let size = expected
-                .map(|n| format!(" / {:.1}", n as f64 / 1048576.0))
-                .unwrap_or_default();
-            report(format!(
-                "{name} · {:.1}{size} MiB",
-                written as f64 / 1048576.0
-            ));
+        if last.elapsed() >= std::time::Duration::from_millis(100) || Some(written) == expected {
+            last = std::time::Instant::now();
+            report(name.to_owned(), written, expected);
         }
     }
     drop(file);
